@@ -1,39 +1,122 @@
-//! Steam 1.1 HFA streaming asset source, HuneX decoders, and synthetic fixtures.
-//! Owned by Codex. Do not break the public entrypoints below (used by `orrery-app`).
+//! Read-only Steam HFA index and original, procedurally drawn demo textures.
+mod image;
+mod synthetic;
+#[cfg(test)]
+mod tests;
 
-use orrery_core::{AssetError, AssetId, AssetSource, InspectionReport, Language, RgbaImage};
+use orrery_core::{
+    AssetError, AssetId, AssetSource, FontAtlasData, InspectionReport, Language, RgbaImage,
+};
+use sha2::{Digest, Sha256};
+use std::collections::HashMap;
+use std::fs::{self, File};
+use std::io::{self, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
+pub use synthetic::SyntheticAssetSource;
 
 pub const STEAM11_EXE_SHA256: &str =
     "7a718cfca3fccafd9d7984e41206473a6152098d6e0f7374c52abf1581b6ad9a";
 
-#[derive(Debug, Default)]
-pub struct SyntheticAssetSource;
+fn io_error(e: io::Error) -> AssetError {
+    AssetError::Io(e.to_string())
+}
+fn decode_error(e: impl std::fmt::Display) -> AssetError {
+    AssetError::Decode(e.to_string())
+}
+fn key(s: &str) -> String {
+    s.replace('\\', "/").to_ascii_lowercase()
+}
 
-impl SyntheticAssetSource {
-    pub fn new() -> Self {
-        Self
+#[derive(Debug)]
+struct Entry {
+    name: String,
+    path: Arc<Path>,
+    offset: u64,
+    size: usize,
+}
+
+impl Entry {
+    fn read(&self) -> Result<Vec<u8>, AssetError> {
+        let mut file = File::open(&self.path).map_err(io_error)?;
+        file.seek(SeekFrom::Start(self.offset)).map_err(io_error)?;
+        let mut bytes = vec![0; self.size];
+        file.read_exact(&mut bytes).map_err(io_error)?;
+        Ok(bytes)
+    }
+
+    fn decoded(&self) -> Result<Vec<u8>, AssetError> {
+        let data = self.read()?;
+        if hunex_lenzu::is_lenzu(&data) {
+            hunex_lenzu::decompress(&data).map_err(decode_error)
+        } else {
+            Ok(data)
+        }
     }
 }
 
-impl AssetSource for SyntheticAssetSource {
-    fn read_bytes(&self, id: &AssetId) -> Result<Arc<[u8]>, AssetError> {
-        Err(AssetError::NotFound(id.0.clone()))
+fn index_hfa(path: &Path) -> Result<Vec<Entry>, AssetError> {
+    let mut file = File::open(path).map_err(io_error)?;
+    let len = file.metadata().map_err(io_error)?.len() as usize;
+    let mut table = vec![0; 16];
+    file.read_exact(&mut table).map_err(io_error)?;
+    let start = hunex_hfa::table_len(&table).map_err(decode_error)?;
+    if start > len {
+        return Err(decode_error("truncated HFA table"));
     }
+    table.resize(start, 0);
+    file.read_exact(&mut table[16..]).map_err(io_error)?;
+    let toc = hunex_hfa::read_toc(&table, len - start).map_err(decode_error)?;
+    let path: Arc<Path> = path.into();
+    Ok(toc
+        .into_iter()
+        .map(|item| Entry {
+            name: key(&item.name),
+            path: path.clone(),
+            offset: (start + item.offset) as u64,
+            size: item.size,
+        })
+        .collect())
+}
 
-    fn load_image(&self, id: &AssetId) -> Result<RgbaImage, AssetError> {
-        Err(AssetError::NotFound(id.0.clone()))
+fn scan(dir: &Path, files: &mut Vec<PathBuf>) -> io::Result<()> {
+    for child in fs::read_dir(dir)? {
+        let child = child?;
+        let kind = child.file_type()?;
+        if kind.is_dir() {
+            scan(&child.path(), files)?;
+        } else if kind.is_file() {
+            let name = child.file_name().to_string_lossy().to_ascii_lowercase();
+            if name == "woh.exe" || name.ends_with(".hfa") || name.ends_with(".mp4") {
+                files.push(child.path());
+            }
+        }
     }
+    Ok(())
+}
 
-    fn exists(&self, _id: &AssetId) -> bool {
-        false
-    }
+fn text_language(name: &str) -> Option<Language> {
+    let stem = name.strip_suffix(".ctd")?;
+    Language::all()
+        .into_iter()
+        .find(|lang| stem.ends_with(lang.hunex_suffix()))
+}
+
+#[derive(Debug)]
+struct Dictionary {
+    entry: usize,
+    text: OnceLock<hunex_ctd::Text>,
 }
 
 #[derive(Debug)]
 pub struct SteamAssetSource {
     root: PathBuf,
+    entries: Vec<Entry>,
+    names: HashMap<String, usize>,
+    dictionaries: HashMap<Language, Dictionary>,
+    movies: HashMap<String, PathBuf>,
+    exe_sha256: Option<String>,
+    hfa_count: usize,
 }
 
 impl SteamAssetSource {
@@ -42,48 +125,231 @@ impl SteamAssetSource {
         if !root.is_dir() {
             return Err(AssetError::InvalidGameDir(root.display().to_string()));
         }
-        Ok(Self { root })
+        let mut files = Vec::new();
+        scan(&root, &mut files).map_err(io_error)?;
+        files.sort();
+        let mut entries = Vec::new();
+        let mut names = HashMap::new();
+        let mut dictionaries = HashMap::new();
+        let mut movies = HashMap::new();
+        let mut exe_sha256 = None;
+        let mut hfa_count = 0;
+        for path in files {
+            let name = key(&path.file_name().unwrap().to_string_lossy());
+            if name == "woh.exe" {
+                let mut hash = Sha256::new();
+                io::copy(&mut File::open(&path).map_err(io_error)?, &mut hash).map_err(io_error)?;
+                exe_sha256 = Some(format!("{:x}", hash.finalize()));
+            } else if name.ends_with(".mp4") {
+                movies.insert(name, path);
+            } else {
+                let archive = key(&path.strip_prefix(&root).unwrap().to_string_lossy());
+                let items = index_hfa(&path)
+                    .map_err(|e| AssetError::InvalidGameDir(format!("{archive}: {e}")))?;
+                hfa_count += 1;
+                for item in items {
+                    let index = entries.len();
+                    // A duplicate remains reachable by archive-relative path.
+                    names.insert(format!("{archive}/{}", item.name), index);
+                    names.entry(item.name.clone()).or_insert(index);
+                    if let Some(lang) = text_language(&item.name) {
+                        let dict = Dictionary {
+                            entry: index,
+                            text: OnceLock::new(),
+                        };
+                        if item
+                            .name
+                            .ends_with(&format!("script_text_{}.ctd", lang.hunex_suffix()))
+                        {
+                            dictionaries.insert(lang, dict);
+                        } else {
+                            dictionaries.entry(lang).or_insert(dict);
+                        }
+                    }
+                    entries.push(item);
+                }
+            }
+        }
+        Ok(Self {
+            root,
+            entries,
+            names,
+            dictionaries,
+            movies,
+            exe_sha256,
+            hfa_count,
+        })
     }
 
     pub fn root(&self) -> &Path {
         &self.root
     }
 
+    fn entry(&self, name: &str) -> Result<&Entry, AssetError> {
+        self.names
+            .get(&key(name))
+            .map(|&i| &self.entries[i])
+            .ok_or_else(|| AssetError::NotFound(name.into()))
+    }
+
+    /// Original stored bytes, including LenZu or HW headers.
+    pub fn read_stored(&self, id: &AssetId) -> Result<Vec<u8>, AssetError> {
+        if let Some(path) = self.movie_path(id) {
+            return fs::read(path).map_err(io_error);
+        }
+        self.entry(id.as_str())?.read()
+    }
+
+    /// Loose movies may be streamed directly by the host.
+    pub fn movie_path(&self, id: &AssetId) -> Option<&Path> {
+        self.movies.get(&key(id.as_str())).map(PathBuf::as_path)
+    }
+
+    pub fn load_script(&self, name: &str) -> Result<hunex_chs::Script, AssetError> {
+        hunex_chs::Script::parse(&self.entry(name)?.decoded()?).map_err(decode_error)
+    }
+
+    pub fn load_text(&self, language: Language) -> Result<&hunex_ctd::Text, AssetError> {
+        let dict = self.dictionaries.get(&language).ok_or_else(|| {
+            AssetError::NotFound(format!("script_text_{}.ctd", language.hunex_suffix()))
+        })?;
+        if let Some(text) = dict.text.get() {
+            return Ok(text);
+        }
+        let text =
+            hunex_ctd::Text::from_bytes(&self.entries[dict.entry].read()?).map_err(decode_error)?;
+        Ok(dict.text.get_or_init(|| text))
+    }
+
+    pub fn lookup_text(&self, language: Language, id: &str) -> Result<&str, AssetError> {
+        self.load_text(language)?
+            .lookup(id)
+            .ok_or_else(|| AssetError::NotFound(format!("{language} {id}")))
+    }
+
+    pub fn load_font_atlas(
+        &self,
+        table: &AssetId,
+        atlas: &AssetId,
+        page: u32,
+    ) -> Result<FontAtlasData, AssetError> {
+        let table = hunex_ccit::Table::parse(&self.entry(table.as_str())?.decoded()?)
+            .map_err(decode_error)?;
+        image::font_page(&table, self.load_image(atlas)?, page)
+    }
+
     pub fn inspect(&self) -> InspectionReport {
-        InspectionReport {
+        let mut report = InspectionReport {
             game_root: self.root.display().to_string(),
-            exe_found: false,
-            exe_sha256: None,
-            exe_matches_steam11: false,
-            hfa_count: 0,
-            total_entries: 0,
+            exe_found: self.exe_sha256.is_some(),
+            exe_sha256: self.exe_sha256.clone(),
+            exe_matches_steam11: self.exe_sha256.as_deref() == Some(STEAM11_EXE_SHA256),
+            hfa_count: self.hfa_count,
+            total_entries: self.entries.len(),
             chs_parsed: 0,
             chs_failed: 0,
-            languages_detected: vec![Language::Ja],
-            sample_entries: Vec::new(),
-            notes: vec!["stub".into()],
+            languages_detected: Language::all()
+                .into_iter()
+                .filter(|lang| {
+                    self.dictionaries.contains_key(lang)
+                        || self.entries.iter().any(|entry| {
+                            entry
+                                .name
+                                .split(['_', '.', '-', '/'])
+                                .any(|part| part == lang.hunex_suffix())
+                        })
+                })
+                .collect(),
+            sample_entries: self
+                .entries
+                .iter()
+                .take(12)
+                .map(|e| e.name.clone())
+                .collect(),
+            notes: Vec::new(),
+        };
+        if report.exe_found && !report.exe_matches_steam11 {
+            report
+                .notes
+                .push("WoH.exe SHA-256 differs from Steam 1.1".into());
         }
+        for entry in self.entries.iter().filter(|e| e.name.ends_with(".chs")) {
+            match entry
+                .decoded()
+                .and_then(|bytes| hunex_chs::Script::parse(&bytes).map_err(decode_error))
+            {
+                Ok(_) => report.chs_parsed += 1,
+                Err(error) => {
+                    report.chs_failed += 1;
+                    report.notes.push(format!("{}: {error}", entry.name));
+                }
+            }
+        }
+        report
     }
 
     pub fn first_image_asset(&self) -> Option<AssetId> {
-        None
+        self.entries
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| image::is_image(&e.name))
+            .map(|(i, e)| {
+                if self.names.get(&e.name) == Some(&i) {
+                    AssetId::new(&e.name)
+                } else {
+                    AssetId::new(format!(
+                        "{}/{}",
+                        key(&e.path.strip_prefix(&self.root).unwrap().to_string_lossy()),
+                        e.name
+                    ))
+                }
+            })
+            .find(|id| self.load_image(id).is_ok())
     }
 
     pub fn first_script_name(&self) -> Option<String> {
-        None
+        self.entries
+            .iter()
+            .find(|e| e.name.ends_with(".chs"))
+            .map(|e| e.name.clone())
+    }
+
+    /// Resolve an extensionless STCH resource name.
+    pub fn image_id(&self, name: &str) -> Result<AssetId, AssetError> {
+        let name = key(name);
+        ["", ".mzp", ".cbg", ".mzx", ".mzx0", ".hep"]
+            .into_iter()
+            .map(|ext| format!("{name}{ext}"))
+            .find(|id| self.names.contains_key(id))
+            .map(AssetId::new)
+            .ok_or(AssetError::NotFound(name))
     }
 }
 
 impl AssetSource for SteamAssetSource {
+    /// Transparently expands LenZu and strips HW to yield playable Ogg Vorbis.
     fn read_bytes(&self, id: &AssetId) -> Result<Arc<[u8]>, AssetError> {
-        Err(AssetError::NotFound(id.0.clone()))
+        if let Some(path) = self.movie_path(id) {
+            return fs::read(path).map(Into::into).map_err(io_error);
+        }
+        let entry = self.entry(id.as_str())?;
+        let bytes = entry.decoded()?;
+        if entry.name.ends_with(".hw") {
+            return Ok(hunex_hw::Hw::parse(&bytes)
+                .map_err(decode_error)?
+                .payload()
+                .into());
+        }
+        Ok(bytes.into())
     }
 
     fn load_image(&self, id: &AssetId) -> Result<RgbaImage, AssetError> {
-        Err(AssetError::NotFound(id.0.clone()))
+        let entry = self.entry(id.as_str())?;
+        image::decode(&entry.decoded()?).map_err(|err| decode_error(format!("{id}: {err}")))
     }
 
-    fn exists(&self, _id: &AssetId) -> bool {
-        false
+    fn exists(&self, id: &AssetId) -> bool {
+        let name = key(id.as_str());
+        self.names.contains_key(&name) || self.movies.contains_key(&name)
     }
 }

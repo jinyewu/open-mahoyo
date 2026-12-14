@@ -1,0 +1,244 @@
+use super::*;
+use std::borrow::Cow;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+struct Fixture(PathBuf);
+impl Fixture {
+    fn new() -> Self {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let path = std::env::temp_dir().join(format!(
+            "orrery-test-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir(&path).unwrap();
+        Self(path)
+    }
+    fn archive(&self, name: &str, items: Vec<(&str, Vec<u8>)>) {
+        let entries = items
+            .into_iter()
+            .map(|(name, data)| hunex_hfa::Entry::new(name.into(), Cow::Owned(data)))
+            .collect();
+        let bytes = hunex_hfa::Archive::new(entries).write().unwrap();
+        fs::write(self.0.join(name), bytes).unwrap();
+    }
+    fn open(&self) -> SteamAssetSource {
+        SteamAssetSource::open(&self.0).unwrap()
+    }
+}
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        fs::remove_dir_all(&self.0).unwrap();
+    }
+}
+
+#[test]
+fn payload_is_read_at_request_time_and_duplicates_are_addressable() {
+    let dir = Fixture::new();
+    fs::create_dir(dir.0.join("data")).unwrap();
+    dir.archive(
+        "a.hfa",
+        vec![("skip", vec![0; 123]), ("Scene", vec![1, 2, 3])],
+    );
+    dir.archive("data/b.HFA", vec![("scene", vec![9])]);
+    let source = dir.open();
+    dir.archive(
+        "a.hfa",
+        vec![("skip", vec![0; 123]), ("Scene", vec![4, 5, 6])],
+    );
+    assert_eq!(
+        &*source.read_bytes(&AssetId::new("SCENE")).unwrap(),
+        &[4, 5, 6]
+    );
+    assert_eq!(
+        source
+            .read_stored(&AssetId::new("data/b.hfa/scene"))
+            .unwrap(),
+        [9]
+    );
+    assert_eq!(source.inspect().total_entries, 3);
+    fs::write(dir.0.join("a.hfa"), b"short").unwrap();
+    assert!(matches!(
+        source.read_bytes(&AssetId::new("scene")),
+        Err(AssetError::Io(_))
+    ));
+    assert!(SteamAssetSource::open(&dir.0).is_err());
+}
+
+#[test]
+fn inspect_chs_sha_and_localized_tables() {
+    let dir = Fixture::new();
+    fs::write(dir.0.join("WoH.exe"), b"abc").unwrap();
+    let mut chs = b"HunexCompiledScriptVer1.00\0".to_vec();
+    for word in [8u32, 0, 0x1b] {
+        chs.extend(word.to_le_bytes());
+    }
+    let mut items = vec![
+        ("1_0.chs", hunex_lenzu::compress(&chs)),
+        ("broken.chs", vec![8]),
+    ];
+    for (name, word) in [
+        ("script_text_ja.ctd", "月"),
+        ("en.ctd", "moon"),
+        ("text_zc.ctd", "蓝"),
+        ("text_zt.ctd", "藍"),
+    ] {
+        let mut table = hunex_ctd::Text::new();
+        table.push_line(word).unwrap();
+        items.push((name, table.to_stored()));
+    }
+    dir.archive("first.hfa", items);
+    let source = dir.open();
+    let report = source.inspect();
+    assert_eq!(
+        (report.hfa_count, report.chs_parsed, report.chs_failed),
+        (1, 1, 1)
+    );
+    assert!(report.exe_found && !report.exe_matches_steam11);
+    assert_eq!(
+        report.exe_sha256.unwrap(),
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    );
+    assert_eq!(report.languages_detected, Language::all());
+    for (language, word) in Language::all().into_iter().zip(["月", "moon", "蓝", "藍"]) {
+        assert_eq!(source.lookup_text(language, "$000000").unwrap(), word);
+        assert!(source.lookup_text(language, "$000001").is_err());
+    }
+    let name = source.first_script_name().unwrap();
+    assert_eq!(source.load_script(&name).unwrap().encode(), chs);
+    assert_eq!(&*source.read_bytes(&AssetId::new(name)).unwrap(), chs);
+}
+
+fn cbg() -> Vec<u8> {
+    let header = hunex_cbg::Header {
+        width: 96,
+        height: 120,
+        bits_per_pixel: 32,
+        stripe_height: 60,
+    };
+    hunex_cbg::encode(&hunex_cbg::Image {
+        header,
+        rgba: [90, 71, 23, 157].repeat(96 * 120),
+    })
+    .unwrap()
+}
+
+#[test]
+fn image_round_trips_include_standalone_tile() {
+    let dir = Fixture::new();
+    let rgba = [85, 148, 199, 255].repeat(512 * 256);
+    let mzp = hunex_image::encode_mzp(&rgba, 512, 256, None).unwrap();
+    let tile = hunex_mzp::parse(&mzp).unwrap().entries[1].to_vec();
+    let hep = hunex_mzx::decompress(&tile).unwrap();
+    dir.archive(
+        "images.hfa",
+        vec![
+            ("bad.cbg", vec![0]),
+            ("good.cbg", hunex_lenzu::compress(&cbg())),
+            ("sky.mzp", mzp),
+            ("tile.mzx", tile),
+            ("tile.hep", hep),
+        ],
+    );
+    let source = dir.open();
+    let first = source.first_image_asset().unwrap();
+    assert_eq!(first.as_str(), "good.cbg");
+    let bg = source.load_image(&first).unwrap();
+    assert_eq!(&*bg.pixels, [90, 71, 23, 157].repeat(96 * 120));
+    for name in ["sky", "tile.mzx", "tile.hep"] {
+        let img = source.load_image(&source.image_id(name).unwrap()).unwrap();
+        assert_eq!((img.width, img.height), (512, 256));
+        assert_eq!(&*img.pixels, rgba);
+    }
+}
+
+#[test]
+fn ccit_uses_index_cell_and_utf8_character() {
+    let dir = Fixture::new();
+    let table = hunex_ccit::Table::from_parts(
+        vec![hunex_ccit::Record {
+            code: hunex_ccit::code_of('星'),
+            index: 0,
+        }],
+        Some(vec![hunex_ccit::Coord {
+            page: 0,
+            x: 73,
+            y: 0,
+            width: 42,
+            height: 73,
+        }]),
+    )
+    .unwrap();
+    dir.archive(
+        "font.hfa",
+        vec![
+            ("test.ccit", hunex_lenzu::compress(&table.to_bytes())),
+            ("atlas.cbg", cbg()),
+        ],
+    );
+    let font = dir
+        .open()
+        .load_font_atlas(&AssetId::new("test.ccit"), &AssetId::new("atlas.cbg"), 0)
+        .unwrap();
+    let glyph = font.glyphs[0];
+    assert_eq!(
+        (glyph.codepoint, glyph.x, glyph.advance),
+        ('星' as u32, 0, 42)
+    );
+}
+
+#[test]
+fn extracts_hw_vorbis_payload() {
+    // A single Ogg page with a synthetic Vorbis identification packet.
+    let mut ogg = vec![0u8; 58];
+    ogg[..6].copy_from_slice(b"OggS\0\x02");
+    ogg[26..35].copy_from_slice(b"\x01\x1e\x01vorbis");
+    ogg[39] = 2;
+    ogg[40..44].copy_from_slice(&48000u32.to_le_bytes());
+    ogg[56] = 0xb8;
+    ogg[57] = 1;
+    let mut crc = 0u32;
+    for &byte in &ogg {
+        crc ^= (byte as u32) << 24;
+        for _ in 0..8 {
+            crc = if crc >> 31 == 1 {
+                (crc << 1) ^ 0x04c11db7
+            } else {
+                crc << 1
+            };
+        }
+    }
+    ogg[22..26].copy_from_slice(&crc.to_le_bytes());
+    let dir = Fixture::new();
+    dir.archive(
+        "sound.hfa",
+        vec![("echo.hw", hunex_hw::wrap(&ogg).unwrap())],
+    );
+    let source = dir.open();
+    let id = AssetId::new("echo.hw");
+    assert_eq!(&*source.read_bytes(&id).unwrap(), ogg);
+    assert_eq!(&source.read_stored(&id).unwrap()[4..8], b"hw  ");
+}
+
+#[test]
+fn synthetic_images_have_straight_alpha_and_are_cached() {
+    let source = SyntheticAssetSource::new();
+    for name in [
+        "bg/starry_mansion",
+        "bg/moonlit_hill",
+        "char/aoko_01",
+        "char/alice_01",
+    ] {
+        let id = AssetId::new(name);
+        let img = source.load_image(&id).unwrap();
+        assert!(source.exists(&id));
+        assert!(Arc::ptr_eq(&img.pixels, &source.read_bytes(&id).unwrap()));
+        if name.starts_with("bg/") {
+            assert_eq!((img.width, img.height), (1920, 1080));
+            assert!(img.pixels.as_chunks::<4>().0.iter().all(|p| p[3] == 255));
+        } else {
+            assert!(img.pixels.as_chunks::<4>().0.iter().any(|p| p[3] == 0));
+            assert!(img.pixels.as_chunks::<4>().0.iter().any(|p| p[3] == 255));
+        }
+    }
+}

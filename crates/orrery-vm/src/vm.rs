@@ -1,0 +1,503 @@
+use crate::demo;
+use hunex_chs::Script;
+use orrery_assets::SteamAssetSource;
+use orrery_core::*;
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::time::Duration;
+
+const HEADER: &[u8] = b"ORRERY_SAV_V1\n";
+
+#[derive(Debug, Serialize, Deserialize)]
+pub(super) enum Value {
+    Word(i32),
+    Text(String),
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub(super) enum Wait {
+    Ready,
+    Message,
+    Choice(u32),
+    Timer {
+        remaining: Duration,
+        total: Duration,
+        fade_in: Option<bool>,
+        interruptible: bool,
+    },
+    Movie,
+    Done,
+}
+
+impl Wait {
+    fn status(self) -> RunStatus {
+        match self {
+            Self::Ready | Self::Timer { .. } => RunStatus::Running,
+            Self::Message => RunStatus::WaitingForInput,
+            Self::Choice(_) => RunStatus::WaitingForChoice,
+            Self::Movie => RunStatus::PlayingMovie,
+            Self::Done => RunStatus::Finished,
+        }
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub(super) struct Tween {
+    pub slot: LayerId,
+    pub mask: i32,
+    pub from: f32,
+    pub to: f32,
+    pub remaining: Duration,
+    pub total: Duration,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub(super) struct State {
+    pub scene: SceneSnapshot,
+    pub language: Language,
+    pub wait: Wait,
+    pub stack: Vec<Value>,
+    pub tweens: Vec<Tween>,
+    pub registers: BTreeMap<u32, i32>,
+    pub flags: BTreeMap<u32, i32>,
+    pub pending_voice: Option<AssetId>,
+    pub message: Option<String>,
+    pub rows: Vec<(String, i32)>,
+    pub page: i32,
+    pub message_count: u32,
+    pub auto_elapsed: Duration,
+    auto: bool,
+}
+
+impl State {
+    pub fn error(&self, message: impl ToString) -> EngineError {
+        EngineError::Script {
+            script: self.scene.script_name.clone(),
+            pc: self.scene.pc,
+            message: message.to_string(),
+        }
+    }
+
+    pub fn set_layer(&mut self, layer: Layer) {
+        self.tweens.retain(|t| t.slot != layer.id);
+        self.scene.layers.retain(|old| old.id != layer.id);
+        self.scene.layers.push(layer);
+        self.scene.layers.sort_by_key(|layer| (layer.z, layer.id));
+    }
+
+    pub fn close_window(&mut self) {
+        self.message = None;
+        self.scene.dialogue = None;
+    }
+
+    pub fn timer(&mut self, ms: i32, fade_in: Option<bool>, interruptible: bool) {
+        let total = Duration::from_millis(ms.max(0) as u64);
+        self.wait = Wait::Timer {
+            remaining: total,
+            total,
+            fade_in,
+            interruptible,
+        };
+    }
+
+    pub fn animate(&mut self, dt: Duration) {
+        self.tweens.retain_mut(|t| {
+            let Some(layer) = self.scene.layers.iter_mut().find(|l| l.id == t.slot) else {
+                return false;
+            };
+            t.remaining = t.remaining.saturating_sub(dt);
+            let value = if t.remaining.is_zero() {
+                t.to
+            } else {
+                t.to + (t.from - t.to) * t.remaining.as_secs_f32() / t.total.as_secs_f32()
+            };
+            if t.mask == 8 {
+                layer.opacity = value;
+            } else {
+                layer.transform.rotation_rad = value;
+            }
+            !t.remaining.is_zero()
+        });
+    }
+
+    fn tick_timer(&mut self, dt: &mut Duration, skip: bool) {
+        let Wait::Timer {
+            remaining,
+            total,
+            fade_in,
+            interruptible,
+        } = self.wait
+        else {
+            return;
+        };
+        self.animate(if skip { remaining } else { remaining.min(*dt) });
+        let left = if skip {
+            Duration::ZERO
+        } else {
+            remaining.saturating_sub(*dt)
+        };
+        *dt = dt.saturating_sub(remaining);
+        if let Some(inward) = fade_in {
+            let t = if total.is_zero() {
+                0.
+            } else {
+                left.as_secs_f32() / total.as_secs_f32()
+            };
+            self.scene.fade_overlay = ColorRgba {
+                a: if inward { t } else { 1. - t },
+                ..ColorRgba::BLACK
+            };
+        }
+        self.wait = if left.is_zero() {
+            Wait::Ready
+        } else {
+            Wait::Timer {
+                remaining: left,
+                total,
+                fade_in,
+                interruptible,
+            }
+        };
+    }
+}
+
+#[derive(Debug)]
+pub struct MahoyoRuntime {
+    pub(super) source: Option<Arc<SteamAssetSource>>,
+    pub(super) script: Script,
+    pub(super) state: State,
+    slots: BTreeMap<u32, Vec<u8>>,
+    strict: bool,
+    skip: bool,
+    sync_movie: bool,
+}
+
+impl MahoyoRuntime {
+    pub fn from_steam(
+        source: Arc<SteamAssetSource>,
+        language: Language,
+    ) -> Result<Self, EngineError> {
+        let name = source
+            .first_script_name()
+            .ok_or_else(|| AssetError::NotFound("*.chs".into()))?;
+        let bytes = source.read_bytes(&AssetId::new(&name))?;
+        let script = Script::parse(&bytes).map_err(|error| match error {
+            hunex_chs::Error::UnregisteredOpcode { offset, opcode } => {
+                EngineError::UnimplementedOpcode {
+                    script: name.clone(),
+                    pc: offset,
+                    opcode: opcode as u16,
+                }
+            }
+            _ => EngineError::Script {
+                script: name.clone(),
+                pc: 0,
+                message: error.to_string(),
+            },
+        })?;
+        source.load_text(language)?;
+        let background = source.first_image_asset();
+        let mut vm = Self::new(name, script, language, Some(source));
+        vm.strict = false;
+        if let Some(id) = background {
+            vm.state
+                .set_layer(layer(0, id, 0, Transform2D::default(), 1.));
+        }
+        Ok(vm)
+    }
+
+    /// Use strict errors for debugging. The Steam UI defaults to a diagnostic dialogue.
+    pub fn set_strict_opcodes(&mut self, strict: bool) {
+        self.strict = strict;
+    }
+    pub fn language(&self) -> Language {
+        self.state.language
+    }
+
+    pub(super) fn new(
+        name: String,
+        script: Script,
+        language: Language,
+        source: Option<Arc<SteamAssetSource>>,
+    ) -> Self {
+        Self {
+            source,
+            script,
+            state: State {
+                scene: SceneSnapshot {
+                    script_name: name,
+                    ..SceneSnapshot::default()
+                },
+                language,
+                wait: Wait::Ready,
+                stack: Vec::new(),
+                tweens: Vec::new(),
+                registers: BTreeMap::new(),
+                flags: BTreeMap::new(),
+                pending_voice: None,
+                message: None,
+                rows: Vec::new(),
+                page: 0,
+                message_count: 0,
+                auto_elapsed: Duration::ZERO,
+                auto: false,
+            },
+            slots: BTreeMap::new(),
+            strict: true,
+            skip: false,
+            sync_movie: false,
+        }
+    }
+
+    // A single MSAD can reference several CTD rows, separated by a line break.
+    fn resolve(&self, mut raw: &str, lang: Language) -> Result<String, EngineError> {
+        let mut output = String::new();
+        while let Some((prefix, tail)) = raw.split_once('$') {
+            output.push_str(prefix);
+            raw = tail;
+            let Some(digits) = tail
+                .get(..6)
+                .filter(|digits| digits.bytes().all(|b| b.is_ascii_digit()))
+            else {
+                output.push('$');
+                continue;
+            };
+            let id = format!("${digits}");
+            let line = if let Some(source) = &self.source {
+                source.lookup_text(lang, &id)?
+            } else {
+                let index = hunex_ctd::parse_id(&id).unwrap();
+                demo::line(index, lang).ok_or_else(|| self.state.error(format!("missing {id}")))?
+            };
+            output.push_str(line);
+            raw = &tail[6..];
+        }
+        output.push_str(raw);
+        Ok(output.replace('^', "\n"))
+    }
+
+    // Resolve everything before updating the frame so a missing language is atomic.
+    pub(super) fn localize(&mut self, lang: Language) -> Result<(), EngineError> {
+        let mut choices = Vec::new();
+        if matches!(self.state.wait, Wait::Choice(_)) {
+            for (index, (raw, _)) in self.state.rows.iter().enumerate() {
+                choices.push(Choice {
+                    index,
+                    label: self.resolve(raw, lang)?,
+                    enabled: true,
+                });
+            }
+        }
+        if let Some(raw) = &self.state.message {
+            let line = self.resolve(raw, lang)?;
+            let (speaker, text) = if self.source.is_none() {
+                line.split_once('|')
+                    .map_or((None, line.as_str()), |(name, line)| {
+                        (Some(name.into()), line)
+                    })
+            } else {
+                (None, line.as_str())
+            };
+            if let Some(dialogue) = &mut self.state.scene.dialogue {
+                dialogue.language = lang;
+                dialogue.speaker = speaker;
+                dialogue.text = text.into();
+            }
+        }
+        self.state.language = lang;
+        self.state.scene.choices = choices;
+        Ok(())
+    }
+
+    fn select(&mut self, index: usize) {
+        if let Wait::Choice(dest) = self.state.wait
+            && let Some((_, value)) = self.state.rows.get(index)
+        {
+            self.state.flags.insert(dest, *value);
+            self.state.rows.clear();
+            self.state.scene.choices.clear();
+            self.state.wait = Wait::Ready;
+        }
+    }
+
+    fn advance(&mut self) {
+        match self.state.wait {
+            Wait::Message => {
+                if let Some(line) = &mut self.state.scene.dialogue
+                    && line.reveal_progress < 1.
+                {
+                    line.reveal_progress = 1.;
+                } else {
+                    self.state.wait = Wait::Ready;
+                }
+            }
+            Wait::Timer {
+                interruptible: true,
+                ..
+            } => {
+                let mut dt = Duration::ZERO;
+                self.state.tick_timer(&mut dt, true);
+            }
+            _ => {}
+        }
+    }
+
+    fn run(&mut self, mut dt: Duration, media: &mut Vec<MediaCommand>) -> Result<(), EngineError> {
+        // A self-jump must never hang the window thread.
+        for _ in 0..65536 {
+            match self.state.wait {
+                Wait::Ready => {
+                    if let Err(error) = self.execute(media) {
+                        if self.strict || !matches!(error, EngineError::UnimplementedOpcode { .. })
+                        {
+                            return Err(error);
+                        }
+                        self.state.scene.fade_overlay = ColorRgba::TRANSPARENT;
+                        self.state.message = None;
+                        self.state.scene.dialogue = Some(Dialogue {
+                            speaker: Some("CHS".into()),
+                            text: error.to_string(),
+                            language: self.language(),
+                            page_break: true,
+                            voice_id: None,
+                            reveal_progress: 1.,
+                        });
+                        self.state.wait = Wait::Done;
+                        return Ok(());
+                    }
+                }
+                Wait::Timer { .. } => {
+                    self.state.tick_timer(&mut dt, self.skip);
+                    if !matches!(self.state.wait, Wait::Ready) {
+                        return Ok(());
+                    }
+                }
+                Wait::Message => {
+                    self.state.animate(dt);
+                    let Some(line) = &mut self.state.scene.dialogue else {
+                        return Err(self.state.error("missing message"));
+                    };
+                    if self.skip {
+                        line.reveal_progress = 1.;
+                        self.state.wait = Wait::Ready;
+                    } else if line.reveal_progress < 1. {
+                        let count = line.text.chars().count().max(1) as f32;
+                        line.reveal_progress =
+                            (line.reveal_progress + dt.as_secs_f32() * 32. / count).min(1.);
+                    } else if self.state.auto {
+                        self.state.auto_elapsed = self.state.auto_elapsed.saturating_add(dt);
+                        if self.state.auto_elapsed >= Duration::from_millis(1400) {
+                            self.state.wait = Wait::Ready;
+                        }
+                    }
+                    return Ok(());
+                }
+                Wait::Choice(_) | Wait::Movie | Wait::Done => {
+                    self.state.animate(dt);
+                    return Ok(());
+                }
+            }
+        }
+        Err(self.state.error("instruction budget exceeded"))
+    }
+}
+
+pub(super) fn layer(
+    slot: u32,
+    texture: AssetId,
+    z: i32,
+    transform: Transform2D,
+    opacity: f32,
+) -> Layer {
+    Layer {
+        id: LayerId(slot),
+        texture,
+        z,
+        transform,
+        opacity,
+        blend: BlendMode::Normal,
+        tint: ColorRgba::WHITE,
+        visible: true,
+    }
+}
+
+impl Engine for MahoyoRuntime {
+    fn step(&mut self, dt: Duration, events: &[InputEvent]) -> Result<FrameOutput, EngineError> {
+        let mut media = Vec::new();
+        let mut elapsed = dt;
+        for event in events {
+            match *event {
+                InputEvent::Advance => self.advance(),
+                InputEvent::SelectChoice(index) => self.select(index),
+                InputEvent::SetLanguage(lang) => self.localize(lang)?,
+                InputEvent::QuickSave(slot) => {
+                    self.slots.insert(slot, self.save_state()?);
+                }
+                InputEvent::QuickLoad(slot) => {
+                    if let Some(bytes) = self.slots.get(&slot).cloned() {
+                        self.load_state(&bytes)?;
+                        // The frame delta elapsed before the saved scene was restored.
+                        elapsed = Duration::ZERO;
+                    }
+                }
+                InputEvent::SkipHeld(value) => self.skip = value,
+                InputEvent::ToggleAuto => self.state.auto = !self.state.auto,
+                InputEvent::MovieFinished(ref id)
+                    if self.state.scene.active_movie.as_ref() == Some(id) =>
+                {
+                    self.state.scene.active_movie = None;
+                    self.sync_movie = false;
+                    self.state.wait = Wait::Ready;
+                }
+                InputEvent::MovieFinished(_) | InputEvent::VoiceFinished(_) => {}
+            }
+        }
+        if std::mem::take(&mut self.sync_movie) {
+            media.push(match self.state.scene.active_movie.clone() {
+                Some(asset) => MediaCommand::PlayMovie { asset },
+                None => MediaCommand::StopMovie,
+            });
+        }
+        self.run(elapsed, &mut media)?;
+        Ok(FrameOutput {
+            scene: self.current_snapshot(),
+            media,
+            status: self.state.wait.status(),
+        })
+    }
+
+    fn current_snapshot(&self) -> SceneSnapshot {
+        self.state.scene.clone()
+    }
+
+    fn save_state(&self) -> Result<Vec<u8>, EngineError> {
+        let mut bytes = HEADER.to_vec();
+        serde_json::to_writer(&mut bytes, &self.state)
+            .map_err(|e| EngineError::Save(e.to_string()))?;
+        Ok(bytes)
+    }
+
+    fn load_state(&mut self, bytes: &[u8]) -> Result<(), EngineError> {
+        let payload = bytes
+            .strip_prefix(HEADER)
+            .ok_or_else(|| EngineError::Save("unknown save version".into()))?;
+        let state: State =
+            serde_json::from_slice(payload).map_err(|e| EngineError::Save(e.to_string()))?;
+        if state.scene.script_name != self.state.scene.script_name
+            || state.scene.pc > self.script.instructions().len()
+            || (state.scene.pc == self.script.instructions().len()
+                && !matches!(state.wait, Wait::Done))
+            || (matches!(state.wait, Wait::Movie) != state.scene.active_movie.is_some())
+            || (matches!(state.wait, Wait::Message) && state.scene.dialogue.is_none())
+            || (matches!(state.wait, Wait::Choice(_)) && state.rows.is_empty())
+        {
+            return Err(EngineError::Save(
+                "invalid continuation for this script".into(),
+            ));
+        }
+        self.sync_movie |= state.scene.active_movie != self.state.scene.active_movie;
+        self.state = state;
+        Ok(())
+    }
+}

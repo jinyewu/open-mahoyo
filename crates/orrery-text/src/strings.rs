@@ -13,10 +13,36 @@ pub fn language_label(lang: Language) -> &'static str {
 
 pub fn hint_text(lang: Language) -> &'static str {
     match lang {
-        Language::ZhHans => "L 切换语言 · A 自动 · Ctrl 快进 · F5/F9 存读 · F 全屏",
-        Language::ZhHant => "L 切換語言 · A 自動 · Ctrl 快進 · F5/F9 存讀 · F 全螢幕",
-        Language::Ja => "L 言語 · A オート · Ctrl スキップ · F5/F9 保存読込 · F 全画面",
-        Language::En => "L Lang · A Auto · Ctrl Skip · F5/F9 Save/Load · F Fullscreen",
+        Language::ZhHans => {
+            "L 语言 · B 历史 · H 隐藏栏 · 右键 隐藏框 · A 自动 · Ctrl 快进 · F5/F9 存读 · F 全屏"
+        }
+        Language::ZhHant => {
+            "L 語言 · B 歷史 · H 隱藏欄 · 右鍵 隱藏框 · A 自動 · Ctrl 快進 · F5/F9 存讀 · F 全螢幕"
+        }
+        Language::Ja => {
+            "L 言語 · B 履歴 · H ヒント · 右クリック 非表示 · A 自動 · Ctrl 飛ばす · F5/F9 · F 全画面"
+        }
+        Language::En => {
+            "L Lang · B Log · H Hint · R-Click Hide · A Auto · Ctrl Skip · F5/F9 · F Full"
+        }
+    }
+}
+
+pub fn backlog_title(lang: Language) -> &'static str {
+    match lang {
+        Language::ZhHans => "历史记录  ·  滚轮 / ↑↓ 翻页 · B / Esc / 右键 返回",
+        Language::ZhHant => "歷史紀錄  ·  滾輪 / ↑↓ 翻頁 · B / Esc / 右鍵 返回",
+        Language::Ja => "バックログ  ·  ホイール / ↑↓ 移動 · B / Esc / 右クリック 閉じる",
+        Language::En => "Backlog  ·  Scroll / ↑↓ Move · B / Esc / R-Click Close",
+    }
+}
+
+pub fn backlog_empty(lang: Language) -> &'static str {
+    match lang {
+        Language::ZhHans => "暂无已读记录",
+        Language::ZhHant => "暫無已讀紀錄",
+        Language::Ja => "まだ履歴がありません",
+        Language::En => "No dialogue recorded yet",
     }
 }
 
@@ -39,6 +65,7 @@ pub enum UiMessage {
     LoadFailed,
     LanguageChanged,
     AutoToggled,
+    AutoResumed,
     EngineError,
 }
 
@@ -72,6 +99,10 @@ impl UiMessage {
             (AutoToggled, ZhHant) => "自動模式切換",
             (AutoToggled, Ja) => "オートモード切替",
             (AutoToggled, En) => "Auto mode toggled",
+            (AutoResumed, ZhHans) => "已恢复上次自动存档",
+            (AutoResumed, ZhHant) => "已恢復上次自動存檔",
+            (AutoResumed, Ja) => "前回のオートセーブから再開しました",
+            (AutoResumed, En) => "Resumed from auto-save",
             (EngineError, ZhHans) => "脚本执行出错（详见日志）",
             (EngineError, ZhHant) => "腳本執行出錯（詳見日誌）",
             (EngineError, Ja) => "スクリプトエラー（ログ参照）",

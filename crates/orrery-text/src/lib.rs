@@ -16,8 +16,11 @@ pub mod strings;
 pub use bitmap::BitmapFont;
 pub use canvas::{Canvas, Rect, Rgba8};
 pub use dialogue::{
-    DialogueRenderer, UiFrame, choice_rects, hit_test_choice, sanitize_hunex_text, visible_chars,
+    BacklogEntry, BacklogView, DialogueRenderer, UiFrame, choice_rects, hit_test_choice,
+    sanitize_hunex_text, visible_chars,
 };
 pub use fonts::{FontRole, FontStack};
 pub use layout::{Line, wrap_lines};
-pub use strings::{UiMessage, hint_text, language_label, movie_skip_hint};
+pub use strings::{
+    UiMessage, backlog_empty, backlog_title, hint_text, language_label, movie_skip_hint,
+};

@@ -8,9 +8,24 @@
 use crate::canvas::{Canvas, Rect, Rgba8};
 use crate::fonts::FontStack;
 use crate::layout::{Line, wrap_lines};
-use crate::strings::{hint_text, language_label, movie_skip_hint};
+use crate::strings::{backlog_empty, backlog_title, hint_text, language_label, movie_skip_hint};
 use orrery_core::{Choice, Dialogue, LOGICAL_HEIGHT, LOGICAL_WIDTH, Language};
 use std::hash::{DefaultHasher, Hash, Hasher};
+
+/// Recorded dialogue line shown in the scrollable backlog overlay.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct BacklogEntry {
+    pub speaker: Option<String>,
+    pub text: String,
+    pub language: Language,
+}
+
+/// View parameters for the scrollable backlog modal (`scroll = 0` shows the latest lines).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BacklogView<'a> {
+    pub entries: &'a [BacklogEntry],
+    pub scroll: usize,
+}
 
 /// Normalizes common HuneX `.ctd` inline markup (`\r\n`, `%n`, `<base|ruby>`, inline `<tag>`).
 pub fn sanitize_hunex_text(raw: &str) -> String {
@@ -90,6 +105,8 @@ pub struct UiFrame<'a> {
     pub toast: Option<&'a str>,
     pub show_hint: bool,
     pub playing_movie: bool,
+    pub hide_ui: bool,
+    pub backlog: Option<BacklogView<'a>>,
 }
 
 /// Number of characters revealed for a `reveal_progress` in `[0, 1]`.
@@ -178,6 +195,10 @@ impl DialogueRenderer {
 
     /// Re-rasterizes the overlay if `ui` changed; returns `true` when the canvas was updated.
     pub fn render(&mut self, ui: &UiFrame) -> bool {
+        let full_choice_screen = ui.choices.len() >= 11;
+        let suppress_dialogue =
+            ui.playing_movie || ui.hide_ui || ui.backlog.is_some() || full_choice_screen;
+        let suppress_choices = ui.playing_movie || ui.hide_ui || ui.backlog.is_some();
         let cleaned = ui.dialogue.map(|d| sanitize_hunex_text(&d.text));
         let total_chars = cleaned.as_ref().map(|s| s.chars().count()).unwrap_or(0);
         let visible = ui
@@ -185,14 +206,20 @@ impl DialogueRenderer {
             .map(|d| visible_chars(total_chars, d.reveal_progress))
             .unwrap_or(0);
         let chrome_key = hash_of(|h| {
-            if !ui.playing_movie
-                && let Some(d) = ui.dialogue
-            {
+            if !suppress_dialogue && let Some(d) = ui.dialogue {
                 (&d.speaker, cleaned.as_deref(), d.language).hash(h);
             }
-            if !ui.playing_movie {
+            if !suppress_choices {
                 for c in ui.choices {
                     (c.index, &c.label, c.enabled).hash(h);
+                }
+            }
+            if let Some(bg) = ui.backlog {
+                (bg.entries.len(), bg.scroll).hash(h);
+                let end = bg.entries.len().saturating_sub(bg.scroll);
+                let start = end.saturating_sub(10);
+                for e in &bg.entries[start..end] {
+                    e.hash(h);
                 }
             }
             (
@@ -201,15 +228,18 @@ impl DialogueRenderer {
                 ui.toast,
                 ui.show_hint,
                 ui.playing_movie,
+                ui.hide_ui,
+                ui.backlog.is_some(),
+                full_choice_screen,
             )
                 .hash(h);
         });
         let frame_key = hash_of(|h| {
             (
                 chrome_key,
-                visible,
+                if suppress_dialogue { 0 } else { visible },
                 ui.dialogue.map(|d| d.page_break),
-                ui.playing_movie,
+                suppress_dialogue,
             )
                 .hash(h);
         });
@@ -222,9 +252,7 @@ impl DialogueRenderer {
             self.chrome_key = Some(chrome_key);
         }
         self.canvas.copy_from(&self.chrome);
-        if !ui.playing_movie
-            && let (Some(d), Some(text)) = (ui.dialogue, cleaned.as_deref())
-        {
+        if !suppress_dialogue && let (Some(d), Some(text)) = (ui.dialogue, cleaned.as_deref()) {
             draw_dialogue_text(&mut self.fonts, &mut self.canvas, d.language, text, visible);
             if visible >= total_chars && ui.choices.is_empty() {
                 draw_continue_marker(&mut self.canvas, d.page_break);
@@ -337,24 +365,24 @@ const BOX_STARS: [(f32, f32, f32, u8, bool); 9] = [
 
 fn draw_chrome(fonts: &mut FontStack, canvas: &mut Canvas, ui: &UiFrame) {
     if ui.playing_movie {
-        draw_pill(
-            fonts,
-            canvas,
-            ui.ui_language,
-            movie_skip_hint(ui.ui_language),
-            LOGICAL_HEIGHT as f32 - 66.0,
-            SILVER.with_alpha(200),
-            SILVER.with_alpha(64),
-        );
+        draw_movie_skip_pill(fonts, canvas, ui.ui_language);
         return;
     }
+    if ui.hide_ui {
+        return;
+    }
+    if let Some(bg) = ui.backlog {
+        draw_backlog(fonts, canvas, ui.ui_language, bg);
+        return;
+    }
+    let full_choice_screen = ui.choices.len() >= 11;
     if !ui.choices.is_empty() {
         canvas.fill_rect(
             Rect::new(0.0, 0.0, LOGICAL_WIDTH as f32, LOGICAL_HEIGHT as f32),
             Rgba8::new(2, 4, 16, 96),
         );
     }
-    if let Some(d) = ui.dialogue {
+    if !full_choice_screen && let Some(d) = ui.dialogue {
         draw_box(canvas);
         if let Some(name) = d.speaker.as_deref().filter(|s| !s.trim().is_empty()) {
             draw_nameplate(fonts, canvas, d.language, name);
@@ -376,6 +404,9 @@ fn draw_chrome(fonts: &mut FontStack, canvas: &mut Canvas, ui: &UiFrame) {
             ui.hovered_choice == Some(i),
             i,
         );
+    }
+    if full_choice_screen {
+        return;
     }
     let mut y = 24.0;
     if ui.show_hint {
@@ -627,6 +658,196 @@ fn draw_pill(
     );
 }
 
+/// High-contrast bottom-right skip pill readable on both pure-white logos and dark openings.
+fn draw_movie_skip_pill(fonts: &mut FontStack, canvas: &mut Canvas, lang: Language) {
+    let text = movie_skip_hint(lang);
+    let tw = fonts.measure(lang, text, HINT_PX);
+    let h = 44.0;
+    let w = tw + 52.0;
+    let y = LOGICAL_HEIGHT as f32 - 68.0;
+    let r = Rect::new(LOGICAL_WIDTH as f32 - 28.0 - w, y, w, h);
+    canvas.soft_glow(r, h * 0.5, 14.0, Rgba8::new(0, 0, 0, 120));
+    canvas.fill_rounded_rect(
+        r,
+        h * 0.5,
+        Rgba8::new(8, 12, 26, 228),
+        Rgba8::new(4, 7, 18, 238),
+    );
+    canvas.stroke_rounded_rect(r, h * 0.5, 1.2, GOLD.with_alpha(165));
+    let lm = fonts.line_metrics(lang, HINT_PX);
+    let baseline = y + h * 0.5 + (lm.ascent + lm.descent) * 0.5;
+    draw_text(
+        fonts,
+        canvas,
+        lang,
+        text.chars(),
+        r.x + 26.0,
+        baseline,
+        HINT_PX,
+        TEXT,
+        true,
+    );
+}
+
+/// Starry-night scrollable backlog modal.
+fn draw_backlog(fonts: &mut FontStack, canvas: &mut Canvas, lang: Language, bg: BacklogView) {
+    canvas.fill_rect(
+        Rect::new(0.0, 0.0, LOGICAL_WIDTH as f32, LOGICAL_HEIGHT as f32),
+        Rgba8::new(4, 7, 20, 224),
+    );
+    let panel = Rect::new(180.0, 80.0, 1560.0, 920.0);
+    canvas.soft_glow(panel, 22.0, 26.0, Rgba8::new(0, 0, 8, 140));
+    canvas.fill_rounded_rect(
+        panel,
+        22.0,
+        Rgba8::new(13, 21, 50, 240),
+        Rgba8::new(6, 10, 28, 246),
+    );
+    canvas.stroke_rounded_rect(panel, 22.0, 1.6, GOLD.with_alpha(210));
+    canvas.stroke_rounded_rect(panel.inset(8.0), 15.0, 1.0, SILVER.with_alpha(64));
+
+    let header_y = panel.y + 46.0;
+    let title = backlog_title(lang);
+    let h_lm = fonts.line_metrics(lang, 26.0);
+    draw_text(
+        fonts,
+        canvas,
+        lang,
+        title.chars(),
+        panel.x + 48.0,
+        header_y + h_lm.ascent * 0.5,
+        26.0,
+        NAME,
+        true,
+    );
+    canvas.fade_line(
+        panel.x + 44.0,
+        panel.y + 82.0,
+        panel.w - 88.0,
+        1.2,
+        GOLD.with_alpha(150),
+    );
+
+    if bg.entries.is_empty() {
+        let empty = backlog_empty(lang);
+        let tw = fonts.measure(lang, empty, 32.0);
+        let lm = fonts.line_metrics(lang, 32.0);
+        draw_text(
+            fonts,
+            canvas,
+            lang,
+            empty.chars(),
+            panel.x + (panel.w - tw) * 0.5,
+            panel.y + panel.h * 0.5 + lm.ascent * 0.5,
+            32.0,
+            SILVER.with_alpha(180),
+            false,
+        );
+        return;
+    }
+
+    let content_x = panel.x + 56.0;
+    let content_w = panel.w - 136.0;
+    let top_y = panel.y + 106.0;
+    let mut cursor_y = panel.y + panel.h - 44.0;
+    let body_px = 30.0;
+    let speaker_px = 24.0;
+    let line_step = body_px * 1.45;
+    let end = bg.entries.len().saturating_sub(bg.scroll);
+    let mut drawn_any = false;
+
+    for entry in bg.entries[..end].iter().rev() {
+        let cleaned = sanitize_hunex_text(&entry.text);
+        let chars: Vec<char> = cleaned.chars().collect();
+        let lines = wrap_lines(&chars, content_w, |c| {
+            fonts.advance(entry.language, c, body_px)
+        });
+        let speaker_h = if entry
+            .speaker
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
+        {
+            34.0
+        } else {
+            0.0
+        };
+        let block_h = speaker_h + (lines.len().max(1) as f32) * line_step + 26.0;
+        let mut block_top = cursor_y - block_h;
+        let oversized_first = block_top < top_y && !drawn_any;
+        if block_top < top_y {
+            if drawn_any {
+                break;
+            }
+            block_top = top_y;
+        }
+        let mut y = block_top;
+        if let Some(name) = entry.speaker.as_deref().filter(|s| !s.trim().is_empty()) {
+            let lm = fonts.line_metrics(entry.language, speaker_px);
+            draw_text(
+                fonts,
+                canvas,
+                entry.language,
+                name.chars(),
+                content_x,
+                y + lm.ascent,
+                speaker_px,
+                NAME,
+                true,
+            );
+            y += speaker_h;
+        }
+        let b_lm = fonts.line_metrics(entry.language, body_px);
+        let bottom_limit = cursor_y - 16.0;
+        for (i, line) in lines.iter().enumerate() {
+            let baseline = y + b_lm.ascent + i as f32 * line_step;
+            if baseline > bottom_limit {
+                break;
+            }
+            draw_text(
+                fonts,
+                canvas,
+                entry.language,
+                chars[line.start..line.end].iter().copied(),
+                content_x,
+                baseline,
+                body_px,
+                TEXT,
+                true,
+            );
+        }
+        canvas.fade_line(
+            content_x,
+            cursor_y - 10.0,
+            content_w,
+            1.0,
+            SILVER.with_alpha(48),
+        );
+        drawn_any = true;
+        if oversized_first {
+            break;
+        }
+        cursor_y = block_top - 8.0;
+    }
+
+    let track = Rect::new(panel.x + panel.w - 30.0, top_y, 6.0, panel.h - 150.0);
+    canvas.fill_rounded_rect(
+        track,
+        3.0,
+        Rgba8::new(255, 255, 255, 28),
+        Rgba8::new(255, 255, 255, 28),
+    );
+    let max_scroll = bg.entries.len().saturating_sub(1).max(1) as f32;
+    let frac = 1.0 - (bg.scroll.min(bg.entries.len()) as f32 / max_scroll).clamp(0.0, 1.0);
+    let thumb_h = (track.h * 0.18).max(36.0);
+    let thumb_y = track.y + (track.h - thumb_h) * frac;
+    canvas.fill_rounded_rect(
+        Rect::new(track.x, thumb_y, track.w, thumb_h),
+        3.0,
+        GOLD.with_alpha(200),
+        GOLD.with_alpha(150),
+    );
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -668,6 +889,8 @@ mod tests {
             toast: None,
             show_hint: true,
             playing_movie: true,
+            hide_ui: false,
+            backlog: None,
         });
         let c = ui_r.canvas();
         let (bx, by) = DIALOGUE_BOX.center();
@@ -677,8 +900,50 @@ mod tests {
             "dialogue box hidden during movie"
         );
         assert!(
-            c.pixel(LOGICAL_WIDTH - 40, LOGICAL_HEIGHT - 45)[3] > 0,
-            "skip pill drawn near bottom-right"
+            c.pixel(LOGICAL_WIDTH - 40, LOGICAL_HEIGHT - 45)[3] > 180,
+            "high-contrast skip pill drawn near bottom-right"
+        );
+    }
+
+    #[test]
+    fn hide_ui_clears_entire_overlay_and_backlog_draws_modal() {
+        let mut ui_r = DialogueRenderer::new(FontStack::default());
+        let d = dialogue("对白", 1.0);
+        ui_r.render(&UiFrame {
+            dialogue: Some(&d),
+            choices: &[],
+            hovered_choice: None,
+            ui_language: Language::ZhHans,
+            toast: None,
+            show_hint: true,
+            playing_movie: false,
+            hide_ui: true,
+            backlog: None,
+        });
+        let (bx, by) = DIALOGUE_BOX.center();
+        assert_eq!(ui_r.canvas().pixel(bx as u32, by as u32)[3], 0);
+        let entries = vec![BacklogEntry {
+            speaker: Some("苍崎青子".into()),
+            text: "历史测试".into(),
+            language: Language::ZhHans,
+        }];
+        ui_r.render(&UiFrame {
+            dialogue: Some(&d),
+            choices: &[],
+            hovered_choice: None,
+            ui_language: Language::ZhHans,
+            toast: None,
+            show_hint: true,
+            playing_movie: false,
+            hide_ui: false,
+            backlog: Some(BacklogView {
+                entries: &entries,
+                scroll: 0,
+            }),
+        });
+        assert!(
+            ui_r.canvas().pixel(960, 540)[3] > 200,
+            "backlog modal fills center"
         );
     }
 
@@ -727,6 +992,8 @@ mod tests {
             toast: None,
             show_hint: true,
             playing_movie: false,
+            hide_ui: false,
+            backlog: None,
         };
         assert!(ui_r.render(&frame));
         let c = ui_r.canvas();
@@ -770,6 +1037,8 @@ mod tests {
             toast: None,
             show_hint: false,
             playing_movie: false,
+            hide_ui: false,
+            backlog: None,
         };
         ui_r.render(&base);
         let rects = choice_rects(2);
@@ -880,6 +1149,8 @@ mod tests {
             toast: Some("クイックセーブしました"),
             show_hint: true,
             playing_movie: false,
+            hide_ui: false,
+            backlog: None,
         });
         // Composite over a night-sky gradient stand-in for the scene.
         let mut bg = Canvas::new(LOGICAL_WIDTH, LOGICAL_HEIGHT);
@@ -922,6 +1193,8 @@ mod tests {
             toast: Some("クイックセーブしました"),
             show_hint: true,
             playing_movie: false,
+            hide_ui: false,
+            backlog: None,
         };
         ui_r.render(&frame);
         let c = ui_r.canvas();

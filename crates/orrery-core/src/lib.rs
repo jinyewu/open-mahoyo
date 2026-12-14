@@ -381,6 +381,11 @@ pub trait Engine {
     fn current_snapshot(&self) -> SceneSnapshot;
     fn save_state(&self) -> Result<Vec<u8>, EngineError>;
     fn load_state(&mut self, bytes: &[u8]) -> Result<(), EngineError>;
+
+    /// Current script display language, if tracked by the engine.
+    fn language(&self) -> Option<Language> {
+        None
+    }
 }
 
 /// Summary produced by `--inspect <game_dir>` without loading full archive payloads.

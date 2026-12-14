@@ -15,6 +15,10 @@ pub enum Action {
     ToggleAuto,
     SkipHeld(bool),
     ToggleFullscreen,
+    ToggleHint,
+    ToggleHideUi,
+    ToggleBacklog,
+    ScrollBacklog(isize),
     Quit,
 }
 
@@ -79,6 +83,10 @@ pub fn key_action(
     match key {
         Key::Named(NamedKey::Space | NamedKey::Enter) => confirm_action(status, choices, hovered),
         Key::Named(NamedKey::Escape) => Some(Action::Quit),
+        Key::Named(NamedKey::ArrowUp) => Some(Action::ScrollBacklog(1)),
+        Key::Named(NamedKey::ArrowDown) => Some(Action::ScrollBacklog(-1)),
+        Key::Named(NamedKey::PageUp) => Some(Action::ScrollBacklog(4)),
+        Key::Named(NamedKey::PageDown) => Some(Action::ScrollBacklog(-4)),
         Key::Named(NamedKey::F5) => Some(Action::QuickSave),
         Key::Named(NamedKey::F9) => Some(Action::QuickLoad),
         Key::Named(NamedKey::F11) => Some(Action::ToggleFullscreen),
@@ -86,6 +94,9 @@ pub fn key_action(
             "l" | "L" => Some(Action::CycleLanguage),
             "a" | "A" => Some(Action::ToggleAuto),
             "f" | "F" => Some(Action::ToggleFullscreen),
+            "h" | "H" => Some(Action::ToggleHint),
+            "v" | "V" => Some(Action::ToggleHideUi),
+            "b" | "B" => Some(Action::ToggleBacklog),
             d if status == RunStatus::WaitingForChoice => d
                 .parse::<usize>()
                 .ok()

@@ -8,7 +8,8 @@ pub use steam11::ImageGeometry;
 mod tests;
 
 use orrery_core::{
-    AssetError, AssetId, AssetSource, FontAtlasData, InspectionReport, Language, RgbaImage,
+    AssetError, AssetId, AssetSlice, AssetSource, FontAtlasData, InspectionReport, Language,
+    RgbaImage,
 };
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
@@ -322,11 +323,15 @@ impl SteamAssetSource {
             .find(|id| self.load_image(id).is_ok())
     }
 
-    pub fn first_script_name(&self) -> Option<String> {
+    pub fn script_names(&self) -> impl Iterator<Item = &str> {
         self.entries
             .iter()
-            .find(|e| e.name.ends_with(".chs"))
-            .map(|e| e.name.clone())
+            .map(|e| e.name.as_str())
+            .filter(|name| name.ends_with(".chs"))
+    }
+
+    pub fn first_script_name(&self) -> Option<String> {
+        self.script_names().next().map(str::to_owned)
     }
 
     pub fn music_id(&self, slot: i32) -> Result<AssetId, AssetError> {
@@ -397,6 +402,39 @@ impl SteamAssetSource {
 }
 
 impl AssetSource for SteamAssetSource {
+    fn open_slice(&self, id: &AssetId) -> Option<AssetSlice> {
+        if let Some(path) = self.movie_path(id) {
+            return Some(AssetSlice {
+                path: path.to_owned(),
+                offset: 0,
+                len: path.metadata().ok()?.len(),
+            });
+        }
+        let entry = self.entry(id.as_str()).ok()?;
+        // Only expose bytes the host can use without LenZu expansion or HW extraction.
+        if entry.name.ends_with(".hw") {
+            return None;
+        }
+        let mut file = File::open(&entry.path).ok()?;
+        let len = entry.size as u64;
+        if entry.offset.checked_add(len)? > file.metadata().ok()?.len() {
+            return None;
+        }
+        let mut prefix = [0; hunex_lenzu::MAGIC.len()];
+        if entry.size >= prefix.len() {
+            file.seek(SeekFrom::Start(entry.offset)).ok()?;
+            file.read_exact(&mut prefix).ok()?;
+            if hunex_lenzu::is_lenzu(&prefix) {
+                return None;
+            }
+        }
+        Some(AssetSlice {
+            path: entry.path.to_path_buf(),
+            offset: entry.offset,
+            len,
+        })
+    }
+
     /// Transparently expands LenZu and strips HW to yield playable Ogg Vorbis.
     fn read_bytes(&self, id: &AssetId) -> Result<Arc<[u8]>, AssetError> {
         if let Some(path) = self.movie_path(id) {

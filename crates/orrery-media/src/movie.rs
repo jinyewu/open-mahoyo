@@ -1,15 +1,19 @@
-//! Video playback bridge powered by local `ffmpeg` (H.264/MP4 → RGBA frames + optional embedded
-//! audio track). Degrades gracefully to a timed skippable placeholder when `ffmpeg` is absent or
-//! when synthetic/missing movie assets cannot be decoded, so unit tests and headless runs never
-//! deadlock in `PlayingMovie`.
+//! Zero-disk streaming video playback bridge powered by local `ffmpeg` (H.264/MP4 → RGBA frames
+//! + optional embedded audio track).
+//!
+//! When [`AssetSource::open_slice`] returns an archive byte range (e.g. `logo.mp4` or
+//! `opening_zc.mp4` inside a Steam 1.1 `.hfa` archive — both have `moov` at byte 28), bytes are
+//! streamed directly from the archive file into `ffmpeg -i pipe:0` in 64 KiB chunks with zero
+//! temporary files and zero full-movie RAM buffering. Falls back cleanly to `read_bytes` piping,
+//! and finally to a timed skippable placeholder if `ffmpeg` or the movie bytes are unavailable.
 
-use orrery_core::{AssetId, AssetSource, InputEvent, RgbaImage};
-use std::io::Read;
-use std::path::PathBuf;
+use orrery_core::{AssetId, AssetSlice, AssetSource, InputEvent, RgbaImage};
+use std::fs::File;
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::JoinHandle;
 use std::time::Duration;
 use tracing::{debug, info, warn};
@@ -23,8 +27,7 @@ pub const VIDEO_HEIGHT: u32 = 720;
 const VIDEO_FPS: u32 = 30;
 const FRAME_BYTES: usize = (VIDEO_WIDTH as usize) * (VIDEO_HEIGHT as usize) * 4;
 const FRAME_INTERVAL: Duration = Duration::from_nanos(1_000_000_000 / VIDEO_FPS as u64);
-
-static NEXT_TMP_ID: AtomicU64 = AtomicU64::new(1);
+const STREAM_CHUNK_BYTES: usize = 64 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MovieState {
@@ -32,16 +35,69 @@ pub enum MovieState {
     Playing { asset: AssetId, elapsed: Duration },
 }
 
-/// Active background `ffmpeg` decoder session. Dropping it signals shutdown, kills the child
-/// process, and deletes the temporary MP4 file.
+#[derive(Clone)]
+enum MovieInput {
+    Slice(AssetSlice),
+    Bytes(Arc<[u8]>),
+}
+
+impl MovieInput {
+    fn mode_label(&self) -> &'static str {
+        match self {
+            Self::Slice(_) => "zero-disk HFA stream",
+            Self::Bytes(_) => "in-memory pipe",
+        }
+    }
+
+    /// Streams raw MP4 bytes into `writer`, aborting early if `cancel` is set or the pipe closes.
+    fn feed_into(&self, mut writer: impl Write, cancel: &AtomicBool) {
+        match self {
+            Self::Slice(slice) => {
+                let Ok(mut file) = File::open(&slice.path) else {
+                    return;
+                };
+                if file.seek(SeekFrom::Start(slice.offset)).is_err() {
+                    return;
+                }
+                let mut remaining = slice.len;
+                let mut buf = vec![0u8; STREAM_CHUNK_BYTES];
+                while remaining > 0 && !cancel.load(Ordering::Relaxed) {
+                    let want = (remaining as usize).min(buf.len());
+                    match file.read(&mut buf[..want]) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            if writer.write_all(&buf[..n]).is_err() {
+                                break;
+                            }
+                            remaining -= n as u64;
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                        Err(_) => break,
+                    }
+                }
+            }
+            Self::Bytes(bytes) => {
+                for chunk in bytes.chunks(STREAM_CHUNK_BYTES) {
+                    if cancel.load(Ordering::Relaxed) || writer.write_all(chunk).is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+        let _ = writer.flush();
+    }
+}
+
+/// Active background `ffmpeg` streaming decoder session.
 struct FfmpegSession {
     cancel: Arc<AtomicBool>,
-    frames: Receiver<RgbaImage>,
+    frames: Option<Receiver<RgbaImage>>,
     /// Receives decoded stereo `f32` PCM once if the MP4 has an embedded audio stream.
     audio: Option<Receiver<Arc<[f32]>>>,
+    video_child: Arc<Mutex<Option<Child>>>,
+    audio_child: Arc<Mutex<Option<Child>>>,
     worker: Option<JoinHandle<()>>,
     audio_worker: Option<JoinHandle<()>>,
-    tmp_path: PathBuf,
     frame_accumulator: Duration,
     received_any_frame: bool,
     eof: bool,
@@ -49,37 +105,40 @@ struct FfmpegSession {
 
 impl FfmpegSession {
     fn spawn(
-        bytes: Arc<[u8]>,
+        input: MovieInput,
         asset: AssetId,
         audio_sample_rate: Option<u32>,
     ) -> Result<Self, String> {
-        let id = NEXT_TMP_ID.fetch_add(1, Ordering::Relaxed);
-        let tmp_path =
-            std::env::temp_dir().join(format!("orrery-movie-{}-{id}.mp4", std::process::id()));
-        std::fs::write(&tmp_path, &bytes).map_err(|e| format!("write temp movie: {e}"))?;
-
         let cancel = Arc::new(AtomicBool::new(false));
         let (frame_tx, frame_rx) = mpsc::sync_channel::<RgbaImage>(4);
+        let video_child: Arc<Mutex<Option<Child>>> = Arc::new(Mutex::new(None));
+        let audio_child: Arc<Mutex<Option<Child>>> = Arc::new(Mutex::new(None));
 
-        let video_path = tmp_path.clone();
+        let video_input = input.clone();
         let video_cancel = Arc::clone(&cancel);
         let video_asset = asset.clone();
+        let video_slot = Arc::clone(&video_child);
         let worker = std::thread::Builder::new()
             .name("orrery-movie-video".into())
             .spawn(move || {
-                run_video_decoder(&video_path, &video_asset, &video_cancel, frame_tx);
+                run_video_decoder(
+                    video_input,
+                    &video_asset,
+                    &video_cancel,
+                    video_slot,
+                    frame_tx,
+                );
             })
             .map_err(|e| format!("spawn video worker: {e}"))?;
 
         let (audio, audio_worker) = if let Some(rate) = audio_sample_rate {
             let (audio_tx, audio_rx) = mpsc::sync_channel::<Arc<[f32]>>(1);
-            let audio_path = tmp_path.clone();
             let audio_cancel = Arc::clone(&cancel);
-            let audio_asset = asset;
+            let audio_slot = Arc::clone(&audio_child);
             let handle = std::thread::Builder::new()
                 .name("orrery-movie-audio".into())
                 .spawn(move || {
-                    run_audio_decoder(&audio_path, &audio_asset, rate, &audio_cancel, audio_tx);
+                    run_audio_decoder(input, &asset, rate, &audio_cancel, audio_slot, audio_tx);
                 })
                 .ok();
             (Some(audio_rx), handle)
@@ -89,11 +148,12 @@ impl FfmpegSession {
 
         Ok(Self {
             cancel,
-            frames: frame_rx,
+            frames: Some(frame_rx),
             audio,
+            video_child,
+            audio_child,
             worker: Some(worker),
             audio_worker,
-            tmp_path,
             frame_accumulator: Duration::ZERO,
             received_any_frame: false,
             eof: false,
@@ -102,15 +162,18 @@ impl FfmpegSession {
 
     fn shutdown(&mut self) {
         self.cancel.store(true, Ordering::Relaxed);
-        // Drain any buffered frame so a blocked `sync_channel::send` unblocks immediately.
-        while self.frames.try_recv().is_ok() {}
+        // Disconnect receivers first so any blocked `SyncSender::send` unblocks immediately.
+        self.frames = None;
+        self.audio = None;
+        // Terminate any active/stalled ffmpeg child so `stdout.read()` and `stdin.write_all()` wake immediately.
+        kill_shared_child(&self.video_child);
+        kill_shared_child(&self.audio_child);
         if let Some(h) = self.worker.take() {
             let _ = h.join();
         }
         if let Some(h) = self.audio_worker.take() {
             let _ = h.join();
         }
-        let _ = std::fs::remove_file(&self.tmp_path);
     }
 }
 
@@ -125,10 +188,26 @@ fn kill_child(child: &mut Child) {
     let _ = child.wait();
 }
 
+fn kill_shared_child(slot: &Mutex<Option<Child>>) {
+    if let Ok(mut guard) = slot.lock()
+        && let Some(child) = guard.as_mut()
+    {
+        let _ = child.kill();
+    }
+}
+
+fn wait_shared_child(slot: &Mutex<Option<Child>>) {
+    let child = slot.lock().ok().and_then(|mut guard| guard.take());
+    if let Some(mut child) = child {
+        let _ = child.wait();
+    }
+}
+
 fn run_video_decoder(
-    path: &PathBuf,
+    input: MovieInput,
     asset: &AssetId,
-    cancel: &AtomicBool,
+    cancel: &Arc<AtomicBool>,
+    child_slot: Arc<Mutex<Option<Child>>>,
     tx: mpsc::SyncSender<RgbaImage>,
 ) {
     let filter = format!(
@@ -136,9 +215,11 @@ fn run_video_decoder(
          pad={VIDEO_WIDTH}:{VIDEO_HEIGHT}:(ow-iw)/2:(oh-ih)/2"
     );
     let mut child = match Command::new("ffmpeg")
-        .args(["-v", "error", "-nostdin", "-i"])
-        .arg(path)
         .args([
+            "-v",
+            "error",
+            "-i",
+            "pipe:0",
             "-vf",
             &filter,
             "-r",
@@ -149,7 +230,7 @@ fn run_video_decoder(
             "rgba",
             "pipe:1",
         ])
-        .stdin(Stdio::null())
+        .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
@@ -161,16 +242,39 @@ fn run_video_decoder(
         }
     };
 
-    let Some(mut stdout) = child.stdout.take() else {
+    let Some(stdin) = child.stdin.take() else {
         kill_child(&mut child);
         return;
     };
+    let Some(mut stdout) = child.stdout.take() else {
+        drop(stdin);
+        kill_child(&mut child);
+        return;
+    };
+    if let Ok(mut guard) = child_slot.lock() {
+        *guard = Some(child);
+    }
+    if cancel.load(Ordering::Relaxed) {
+        drop(stdin);
+        drop(stdout);
+        kill_shared_child(&child_slot);
+        wait_shared_child(&child_slot);
+        return;
+    }
+
+    let feeder_cancel = Arc::clone(cancel);
+    let feeder = std::thread::Builder::new()
+        .name("orrery-movie-feed".into())
+        .spawn(move || {
+            input.feed_into(stdin, &feeder_cancel);
+        })
+        .ok();
 
     let mut frame_count: u64 = 0;
     loop {
         if cancel.load(Ordering::Relaxed) {
-            kill_child(&mut child);
-            return;
+            kill_shared_child(&child_slot);
+            break;
         }
         let mut buf = vec![0u8; FRAME_BYTES];
         let mut read = 0;
@@ -181,8 +285,9 @@ fn run_video_decoder(
                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
                 Err(err) => {
                     warn!(%asset, %err, "ffmpeg stdout read error");
-                    kill_child(&mut child);
-                    return;
+                    kill_shared_child(&child_slot);
+                    read = 0;
+                    break;
                 }
             }
         }
@@ -194,25 +299,32 @@ fn run_video_decoder(
         };
         frame_count += 1;
         if tx.send(img).is_err() || cancel.load(Ordering::Relaxed) {
-            kill_child(&mut child);
-            return;
+            kill_shared_child(&child_slot);
+            break;
         }
     }
-    let _ = child.wait();
+    drop(stdout);
+    wait_shared_child(&child_slot);
+    if let Some(h) = feeder {
+        let _ = h.join();
+    }
     debug!(%asset, frames = frame_count, "ffmpeg video decoder finished");
 }
 
 fn run_audio_decoder(
-    path: &PathBuf,
+    input: MovieInput,
     asset: &AssetId,
     sample_rate: u32,
-    cancel: &AtomicBool,
+    cancel: &Arc<AtomicBool>,
+    child_slot: Arc<Mutex<Option<Child>>>,
     tx: mpsc::SyncSender<Arc<[f32]>>,
 ) {
     let mut child = match Command::new("ffmpeg")
-        .args(["-v", "error", "-nostdin", "-i"])
-        .arg(path)
         .args([
+            "-v",
+            "error",
+            "-i",
+            "pipe:0",
             "-vn",
             "-map",
             "0:a:0",
@@ -224,7 +336,7 @@ fn run_audio_decoder(
             &sample_rate.to_string(),
             "pipe:1",
         ])
-        .stdin(Stdio::null())
+        .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
@@ -233,19 +345,41 @@ fn run_audio_decoder(
         Err(_) => return,
     };
 
-    let Some(mut stdout) = child.stdout.take() else {
+    let Some(stdin) = child.stdin.take() else {
         kill_child(&mut child);
         return;
     };
+    let Some(mut stdout) = child.stdout.take() else {
+        drop(stdin);
+        kill_child(&mut child);
+        return;
+    };
+    if let Ok(mut guard) = child_slot.lock() {
+        *guard = Some(child);
+    }
+    if cancel.load(Ordering::Relaxed) {
+        drop(stdin);
+        drop(stdout);
+        kill_shared_child(&child_slot);
+        wait_shared_child(&child_slot);
+        return;
+    }
 
-    // Cap embedded audio decode at 64 MiB (~8.5 min stereo 48kHz f32) for safety.
+    let feeder_cancel = Arc::clone(cancel);
+    let feeder = std::thread::Builder::new()
+        .name("orrery-movie-af".into())
+        .spawn(move || {
+            input.feed_into(stdin, &feeder_cancel);
+        })
+        .ok();
+
     const MAX_AUDIO_BYTES: usize = 64 * 1024 * 1024;
     let mut raw = Vec::new();
     let mut chunk = [0u8; 32 * 1024];
     loop {
         if cancel.load(Ordering::Relaxed) {
-            kill_child(&mut child);
-            return;
+            kill_shared_child(&child_slot);
+            break;
         }
         match stdout.read(&mut chunk) {
             Ok(0) => break,
@@ -253,18 +387,22 @@ fn run_audio_decoder(
                 let take = n.min(MAX_AUDIO_BYTES.saturating_sub(raw.len()));
                 raw.extend_from_slice(&chunk[..take]);
                 if raw.len() >= MAX_AUDIO_BYTES {
-                    kill_child(&mut child);
+                    kill_shared_child(&child_slot);
                     break;
                 }
             }
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(_) => {
-                kill_child(&mut child);
-                return;
+                kill_shared_child(&child_slot);
+                break;
             }
         }
     }
-    let _ = child.wait();
+    drop(stdout);
+    wait_shared_child(&child_slot);
+    if let Some(h) = feeder {
+        let _ = h.join();
+    }
     if raw.len() < 8 || cancel.load(Ordering::Relaxed) {
         debug!(%asset, "movie has no embedded audio track (expected for OP)");
         return;
@@ -397,8 +535,8 @@ impl MovieBridge {
         };
     }
 
-    /// Starts real `ffmpeg` decoding from `source` when bytes and `ffmpeg` are available;
-    /// otherwise falls back gracefully to [`Self::play`].
+    /// Starts real `ffmpeg` streaming from `source` (`open_slice` zero-disk first, else
+    /// `read_bytes`), falling back gracefully to [`Self::play`].
     pub fn play_from_source(
         &mut self,
         asset: AssetId,
@@ -406,24 +544,31 @@ impl MovieBridge {
         audio_sample_rate: Option<u32>,
     ) {
         self.clear_session();
-        let bytes = match source.read_bytes(&asset) {
-            Ok(b) if !b.is_empty() => b,
-            Ok(_) => {
-                warn!(%asset, "movie asset is empty; falling back to placeholder");
-                return self.play(asset);
-            }
-            Err(err) => {
-                warn!(%asset, %err, "movie asset unavailable; falling back to placeholder");
-                return self.play(asset);
+        let input = if let Some(slice) = source.open_slice(&asset)
+            && slice.len > 0
+        {
+            MovieInput::Slice(slice)
+        } else {
+            match source.read_bytes(&asset) {
+                Ok(b) if !b.is_empty() => MovieInput::Bytes(b),
+                Ok(_) => {
+                    warn!(%asset, "movie asset is empty; falling back to placeholder");
+                    return self.play(asset);
+                }
+                Err(err) => {
+                    warn!(%asset, %err, "movie asset unavailable; falling back to placeholder");
+                    return self.play(asset);
+                }
             }
         };
         if !self.has_ffmpeg() {
             warn!(%asset, "ffmpeg not found on PATH; falling back to placeholder");
             return self.play(asset);
         }
-        match FfmpegSession::spawn(bytes, asset.clone(), audio_sample_rate) {
+        let mode = input.mode_label();
+        match FfmpegSession::spawn(input, asset.clone(), audio_sample_rate) {
             Ok(session) => {
-                info!(movie = %asset, "starting ffmpeg H.264/MP4 playback");
+                info!(movie = %asset, mode, "starting ffmpeg H.264/MP4 playback");
                 self.session = Some(session);
                 self.state = MovieState::Playing {
                     asset,
@@ -493,7 +638,6 @@ impl MovieBridge {
         };
 
         if let Some(session) = &mut self.session {
-            // Check for embedded audio once.
             if let Some(rx) = &session.audio {
                 match rx.try_recv() {
                     Ok(pcm) => {
@@ -508,11 +652,14 @@ impl MovieBridge {
             }
 
             session.frame_accumulator += dt;
-            // Pull first frame as soon as ready; subsequent frames pace at 30 fps.
             while !session.eof
                 && (!session.received_any_frame || session.frame_accumulator >= FRAME_INTERVAL)
             {
-                match session.frames.try_recv() {
+                let Some(rx) = &session.frames else {
+                    session.eof = true;
+                    break;
+                };
+                match rx.try_recv() {
                     Ok(frame) => {
                         if session.received_any_frame {
                             session.frame_accumulator =
@@ -525,7 +672,6 @@ impl MovieBridge {
                         self.frame_dirty = true;
                     }
                     Err(TryRecvError::Empty) => {
-                        // Clamp accumulator while waiting on ffmpeg startup/seek so we don't fast-forward.
                         if session.frame_accumulator > FRAME_INTERVAL * 2 {
                             session.frame_accumulator = FRAME_INTERVAL;
                         }
@@ -541,14 +687,25 @@ impl MovieBridge {
             if session.eof {
                 let received = session.received_any_frame;
                 self.clear_session();
-                self.state = MovieState::Idle;
-                info!(movie = %asset, decoded_frames = received, "ffmpeg movie finished");
-                return Some(InputEvent::MovieFinished(asset));
+                if received {
+                    self.state = MovieState::Idle;
+                    info!(movie = %asset, "ffmpeg movie finished");
+                    return Some(InputEvent::MovieFinished(asset));
+                }
+                warn!(
+                    movie = %asset,
+                    timeout_ms = self.timeout.as_millis() as u64,
+                    "ffmpeg decoder produced zero frames; falling back to timed placeholder"
+                );
+                self.state = MovieState::Playing {
+                    asset,
+                    elapsed: Duration::ZERO,
+                };
+                return None;
             }
             return None;
         }
 
-        // Timed placeholder fallback.
         let elapsed = match &self.state {
             MovieState::Playing { elapsed, .. } => *elapsed,
             MovieState::Idle => return None,
@@ -572,6 +729,7 @@ impl Drop for MovieBridge {
 mod tests {
     use super::*;
     use orrery_core::AssetError;
+    use std::path::Path;
 
     fn op() -> AssetId {
         AssetId::new("movie/op")
@@ -639,45 +797,61 @@ mod tests {
         );
     }
 
+    fn find_hfa_slice(hfa: &Path, target: &str) -> Option<AssetSlice> {
+        let mut f = File::open(hfa).ok()?;
+        let mut hdr = [0u8; 16];
+        f.read_exact(&mut hdr).ok()?;
+        let count = u32::from_le_bytes(hdr[12..16].try_into().unwrap()) as usize;
+        let base = 16 + (count as u64) * 128;
+        for _ in 0..count {
+            let mut rec = [0u8; 128];
+            f.read_exact(&mut rec).ok()?;
+            let end = rec[..96].iter().position(|&b| b == 0).unwrap_or(96);
+            let name = String::from_utf8_lossy(&rec[..end]);
+            if name.eq_ignore_ascii_case(target) {
+                let off = u32::from_le_bytes(rec[96..100].try_into().unwrap()) as u64;
+                let sz = u32::from_le_bytes(rec[100..104].try_into().unwrap()) as u64;
+                return Some(AssetSlice {
+                    path: hfa.to_path_buf(),
+                    offset: base + off,
+                    len: sz,
+                });
+            }
+        }
+        None
+    }
+
+    struct SliceOnlySource(AssetSlice);
+    impl AssetSource for SliceOnlySource {
+        fn read_bytes(&self, _: &AssetId) -> Result<Arc<[u8]>, AssetError> {
+            panic!("zero-disk stream must not call read_bytes");
+        }
+        fn load_image(&self, id: &AssetId) -> Result<RgbaImage, AssetError> {
+            Err(AssetError::NotFound(id.0.clone()))
+        }
+        fn exists(&self, _: &AssetId) -> bool {
+            true
+        }
+        fn open_slice(&self, _: &AssetId) -> Option<AssetSlice> {
+            Some(self.0.clone())
+        }
+    }
+
     #[test]
     #[ignore = "requires local Steam 1.1 data00400.hfa and ffmpeg"]
     fn decodes_real_steam_logo_mp4() {
-        use std::io::Seek;
-        let path = std::path::Path::new("/Users/sober/Games/WITCH ON THE HOLY NIGHT/data00400.hfa");
-        if !path.is_file() {
+        let path = Path::new("/Users/sober/Games/WITCH ON THE HOLY NIGHT/data00400.hfa");
+        let Some(slice) = find_hfa_slice(path, "logo.mp4") else {
             return;
-        }
-        let mut f = std::fs::File::open(path).unwrap();
-        let mut hdr = [0u8; 16];
-        f.read_exact(&mut hdr).unwrap();
-        let count = u32::from_le_bytes(hdr[12..16].try_into().unwrap()) as usize;
-        let mut rec = [0u8; 128];
-        f.read_exact(&mut rec).unwrap();
-        let off = u32::from_le_bytes(rec[96..100].try_into().unwrap()) as u64;
-        let sz = u32::from_le_bytes(rec[100..104].try_into().unwrap()) as usize;
-        let base = 16 + (count as u64) * 128;
-        f.seek(std::io::SeekFrom::Start(base + off)).unwrap();
-        let mut bytes = vec![0u8; sz];
-        f.read_exact(&mut bytes).unwrap();
-
-        struct SingleMp4(Arc<[u8]>);
-        impl AssetSource for SingleMp4 {
-            fn read_bytes(&self, _: &AssetId) -> Result<Arc<[u8]>, AssetError> {
-                Ok(Arc::clone(&self.0))
-            }
-            fn load_image(&self, id: &AssetId) -> Result<RgbaImage, AssetError> {
-                Err(AssetError::NotFound(id.0.clone()))
-            }
-            fn exists(&self, _: &AssetId) -> bool {
-                true
-            }
-        }
-
-        let src = SingleMp4(Arc::from(bytes));
+        };
+        let src = SliceOnlySource(slice);
         let mut m = MovieBridge::new(Duration::from_secs(5));
         let id = AssetId::new("logo.mp4");
         m.play_from_source(id.clone(), &src, Some(48_000));
-        assert!(m.is_decoding(), "ffmpeg session started");
+        assert!(
+            m.is_decoding(),
+            "ffmpeg session started via zero-disk slice"
+        );
 
         let mut decoded = 0;
         let mut got_audio = false;
@@ -696,6 +870,34 @@ mod tests {
         }
         assert!(decoded >= 5, "decoded {decoded} real logo.mp4 frames");
         assert!(got_audio, "decoded embedded AAC audio from logo.mp4");
+        assert_eq!(m.skip(), Some(InputEvent::MovieFinished(id)));
+    }
+
+    #[test]
+    #[ignore = "requires local Steam 1.1 data02900.hfa and ffmpeg"]
+    fn streams_real_steam_opening_zc_zero_disk() {
+        let path = Path::new("/Users/sober/Games/WITCH ON THE HOLY NIGHT/data02900.hfa");
+        let Some(slice) = find_hfa_slice(path, "opening_zc.mp4") else {
+            return;
+        };
+        let src = SliceOnlySource(slice);
+        let mut m = MovieBridge::new(Duration::from_secs(5));
+        let id = AssetId::new("opening_zc.mp4");
+        m.play_from_source(id.clone(), &src, None);
+        assert!(m.is_decoding());
+
+        let mut decoded = 0;
+        for _ in 0..120 {
+            std::thread::sleep(Duration::from_millis(16));
+            let _ = m.update(Duration::from_millis(34));
+            if m.take_video_frame().is_some() {
+                decoded += 1;
+            }
+            if decoded >= 5 {
+                break;
+            }
+        }
+        assert!(decoded >= 5, "streamed {decoded} opening_zc.mp4 frames");
         assert_eq!(m.skip(), Some(InputEvent::MovieFinished(id)));
     }
 }

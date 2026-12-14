@@ -67,8 +67,18 @@ pub(super) struct State {
     pub entry: Option<String>,
     #[serde(default)]
     pub delayed: Vec<(Duration, MediaCommand)>,
+    #[serde(default)]
+    pub active_bgm: Option<(AssetId, bool, f32)>,
     pub stack: Vec<Value>,
     pub tweens: Vec<Tween>,
+    #[serde(default)]
+    pub shakes: Vec<crate::stage::Shake>,
+    #[serde(default)]
+    pub wait_age: Duration,
+    #[serde(default)]
+    pub skip_target: Option<usize>,
+    #[serde(default)]
+    pub restricted: bool,
     pub registers: BTreeMap<u32, i32>,
     pub flags: BTreeMap<u32, i32>,
     pub pending_voice: Option<AssetId>,
@@ -77,7 +87,7 @@ pub(super) struct State {
     pub page: i32,
     pub message_count: u32,
     pub auto_elapsed: Duration,
-    auto: bool,
+    pub(super) auto: bool,
 }
 
 impl State {
@@ -112,6 +122,8 @@ impl State {
     }
 
     pub fn animate(&mut self, dt: Duration) {
+        self.wait_age = self.wait_age.saturating_add(dt);
+        self.tick_shakes(dt);
         self.tweens.retain_mut(|t| {
             let Some(layer) = self.scene.layers.iter_mut().find(|l| l.id == t.slot) else {
                 return false;
@@ -189,8 +201,9 @@ pub struct MahoyoRuntime {
     pub(super) state: State,
     slots: BTreeMap<u32, Vec<u8>>,
     pub(super) strict: bool,
-    skip: bool,
+    pub(super) skip: bool,
     sync_movie: bool,
+    sync_bgm: bool,
     #[cfg(test)]
     pub(super) executed: std::collections::BTreeSet<u32>,
 }
@@ -215,6 +228,8 @@ impl MahoyoRuntime {
         let s = &mut self.state;
         s.scene.script_name = name;
         s.scene.pc = 0;
+        s.skip_target = None;
+        s.restricted = false;
         s.stack.clear();
         s.registers.clear();
         s.rows.clear();
@@ -260,17 +275,17 @@ impl MahoyoRuntime {
             },
         })?;
         source.load_text(language)?;
-        let main = matches!(
-            name.as_str(),
-            "start_script.chs" | "1_0.chs" | "1_1.chs" | "1_2.chs" | "opening.chs"
-        );
-        let background = if main {
+        // Retail scripts prepare their own stage. Keep the P0 preview for
+        // minimal archives without either boot script.
+        let retail = source.exists(&AssetId::new("start_script.chs"))
+            || source.exists(&AssetId::new("1_0.chs"));
+        let background = if retail {
             None
         } else {
             source.first_image_asset()
         };
         let logo = AssetId::new("logo.mp4");
-        let play_logo = script_name.is_none() && main && source.exists(&logo);
+        let play_logo = script_name.is_none() && retail && source.exists(&logo);
         let mut vm = Self::new(name, script, language, Some(source));
         if play_logo {
             vm.state.scene.active_movie = Some(logo);
@@ -312,8 +327,13 @@ impl MahoyoRuntime {
                 sprites: BTreeMap::new(),
                 entry: None,
                 delayed: Vec::new(),
+                active_bgm: None,
                 stack: Vec::new(),
                 tweens: Vec::new(),
+                shakes: Vec::new(),
+                wait_age: Duration::ZERO,
+                skip_target: None,
+                restricted: false,
                 registers: BTreeMap::new(),
                 flags: BTreeMap::new(),
                 pending_voice: None,
@@ -328,6 +348,7 @@ impl MahoyoRuntime {
             strict: true,
             skip: false,
             sync_movie: false,
+            sync_bgm: false,
             #[cfg(test)]
             executed: Default::default(),
         }
@@ -409,6 +430,7 @@ impl MahoyoRuntime {
             self.state.flags.insert(dest, *value);
             self.state.rows.clear();
             self.state.scene.choices.clear();
+            self.state.scene.layers.retain(|l| l.id.0 < 64);
             self.state.wait = Wait::Ready;
         }
     }
@@ -460,7 +482,9 @@ impl MahoyoRuntime {
                     }
                 }
                 Wait::Timer { .. } => {
-                    let skip = self.skip && self.state.scene.active_movie.is_none();
+                    let skip = self.skip
+                        && self.state.scene.active_movie.is_none()
+                        && !self.state.restricted;
                     self.state.tick_timer(&mut dt, skip);
                     if !matches!(self.state.wait, Wait::Ready) {
                         return Ok(());
@@ -471,7 +495,7 @@ impl MahoyoRuntime {
                     let Some(line) = &mut self.state.scene.dialogue else {
                         return Err(self.state.error("missing message"));
                     };
-                    if self.skip {
+                    if self.skip && !self.state.restricted {
                         line.reveal_progress = 1.;
                         self.state.wait = Wait::Ready;
                     } else if line.reveal_progress < 1. {
@@ -536,12 +560,31 @@ impl Engine for MahoyoRuntime {
                         elapsed = Duration::ZERO;
                     }
                 }
-                InputEvent::SkipHeld(value) => self.skip = value,
+                InputEvent::SkipHeld(value) => {
+                    self.skip = value;
+                    if value && let Some(target) = self.state.skip_target.take() {
+                        if self.state.scene.active_movie.take().is_some() {
+                            media.push(MediaCommand::StopMovie);
+                            self.sync_movie = false;
+                        }
+                        self.state.close_window();
+                        self.state.rows.clear();
+                        self.state.scene.choices.clear();
+                        self.state.scene.layers.retain(|l| l.id.0 < 64);
+                        self.state.scene.fade_overlay = ColorRgba::TRANSPARENT;
+                        self.state.delayed.clear();
+                        self.state.scene.pc = target;
+                        self.state.stack.clear();
+                        self.state.wait = Wait::Ready;
+                    }
+                }
                 InputEvent::ToggleAuto => self.state.auto = !self.state.auto,
                 InputEvent::MovieFinished(ref id)
                     if self.state.scene.active_movie.as_ref() == Some(id) =>
                 {
                     self.state.scene.active_movie = None;
+                    let was_movie_wait = matches!(self.state.wait, Wait::Movie);
+                    let mut opening_preroll = false;
                     // A skip can arrive during the opening's timed BGM pre-roll.
                     if matches!(self.state.wait, Wait::Timer { .. })
                         && self.state.scene.script_name == "opening.chs"
@@ -551,9 +594,12 @@ impl Engine for MahoyoRuntime {
                     {
                         self.state.scene.pc += end;
                         self.state.stack.clear();
+                        opening_preroll = true;
                     }
                     self.sync_movie = false;
-                    self.state.wait = Wait::Ready;
+                    if was_movie_wait || opening_preroll {
+                        self.state.wait = Wait::Ready;
+                    }
                 }
                 InputEvent::MovieFinished(_) | InputEvent::VoiceFinished(_) => {}
             }
@@ -562,6 +608,17 @@ impl Engine for MahoyoRuntime {
             media.push(match self.state.scene.active_movie.clone() {
                 Some(asset) => MediaCommand::PlayMovie { asset },
                 None => MediaCommand::StopMovie,
+            });
+        }
+        if std::mem::take(&mut self.sync_bgm) {
+            media.push(match self.state.active_bgm.clone() {
+                Some((asset, loop_audio, volume)) => MediaCommand::PlayBgm {
+                    asset,
+                    loop_audio,
+                    volume,
+                    fade_ms: 0,
+                },
+                None => MediaCommand::StopBgm { fade_ms: 0 },
             });
         }
         self.state.delayed.retain_mut(|(due, cmd)| {
@@ -586,7 +643,7 @@ impl Engine for MahoyoRuntime {
     }
 
     fn current_snapshot(&self) -> SceneSnapshot {
-        self.state.scene.clone()
+        self.state.snapshot()
     }
 
     fn save_state(&self) -> Result<Vec<u8>, EngineError> {
@@ -621,6 +678,7 @@ impl Engine for MahoyoRuntime {
             .instructions()
             .len();
         if state.scene.pc > length
+            || state.skip_target.is_some_and(|pc| pc >= length)
             || (state.scene.pc == length && !matches!(state.wait, Wait::Done))
             || (matches!(state.wait, Wait::Movie) && state.scene.active_movie.is_none())
             || (matches!(state.wait, Wait::Message) && state.scene.dialogue.is_none())
@@ -634,7 +692,13 @@ impl Engine for MahoyoRuntime {
             self.script = script;
         }
         self.sync_movie |= state.scene.active_movie != self.state.scene.active_movie;
+        self.sync_bgm |= state.active_bgm != self.state.active_bgm
+            || (state.scene.active_movie.is_some() && state.active_bgm.is_some());
         self.state = state;
         Ok(())
+    }
+
+    fn language(&self) -> Option<Language> {
+        Some(self.state.language)
     }
 }

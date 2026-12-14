@@ -55,6 +55,10 @@ struct Cli {
     /// Disable audio output.
     #[arg(long)]
     mute: bool,
+
+    /// Resume from the automatic exit save (`game-auto.sav`) when using `--game`.
+    #[arg(long = "continue", requires = "game")]
+    resume: bool,
 }
 
 fn init_tracing() {
@@ -84,6 +88,7 @@ fn run(cli: Cli) -> Result<(), String> {
         smoke_frames: cli.smoke_frames,
         fullscreen: cli.fullscreen,
         mute: cli.mute,
+        resume: cli.resume,
     };
     if let Some(dir) = cli.inspect {
         return run_inspect(dir, cli.json);
@@ -102,6 +107,7 @@ fn run(cli: Cli) -> Result<(), String> {
             assets,
             language: cli.lang,
             save_path: app::save_path("game-quick"),
+            auto_save_path: Some(app::save_path("game-auto")),
             title: "orrery · 魔法使いの夜".into(),
         }
     } else {
@@ -110,6 +116,7 @@ fn run(cli: Cli) -> Result<(), String> {
             assets: Arc::new(SyntheticAssetSource::new()),
             language: cli.lang,
             save_path: app::save_path("demo-quick"),
+            auto_save_path: None,
             title: "orrery · demo".into(),
         }
     };

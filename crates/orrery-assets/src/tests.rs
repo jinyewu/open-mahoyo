@@ -297,3 +297,35 @@ fn movie_reads_only_the_requested_archive_entry() {
         payload
     );
 }
+
+#[test]
+fn slices_match_raw_entries_and_exclude_transformed_payloads() {
+    let dir = Fixture::new();
+    dir.archive(
+        "movies.hfa",
+        vec![
+            ("before", vec![11; 79]),
+            ("op.mp4", (0..=255).collect()),
+            ("next", vec![15; 3]),
+            ("packed.mp4", hunex_lenzu::compress(&[7; 64])),
+            ("voice.hw", vec![0; 64]),
+        ],
+    );
+    let source = dir.open();
+    let id = AssetId::new("MOVIES.HFA/OP.MP4");
+    let slice = source.open_slice(&id).unwrap();
+    assert_eq!(slice.path, dir.0.join("movies.hfa"));
+    assert_eq!(slice.offset, 16 + 5 * 128 + 79);
+    assert_eq!(slice.len, 256);
+    for id in [id, AssetId::new("next")] {
+        let slice = source.open_slice(&id).unwrap();
+        let mut file = File::open(slice.path).unwrap();
+        file.seek(SeekFrom::Start(slice.offset)).unwrap();
+        let mut bytes = Vec::new();
+        file.take(slice.len).read_to_end(&mut bytes).unwrap();
+        assert_eq!(bytes, source.read_stored(&id).unwrap());
+    }
+    for name in ["packed.mp4", "voice", "absent.mp4"] {
+        assert!(source.open_slice(&AssetId::new(name)).is_none());
+    }
+}

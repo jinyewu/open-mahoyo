@@ -4,6 +4,28 @@ use crate::vm::{MahoyoRuntime, State, Value, Wait};
 use orrery_core::*;
 use std::time::Duration;
 
+// Stack arity of known effects that need additional renderer or mixer support.
+// This list also drives strict mode and the corpus coverage report.
+pub(super) fn deferred_arity(op: u32) -> Option<usize> {
+    Some(match op {
+        0x186 => 3,
+        0x196 => 6, // sound envelopes
+        0x254 | 0x257 => 2,
+        0x258 => 3,
+        0x259 => 7,
+        0x25b => 4, // masks, noise, waves
+        0x278 => 5,
+        0x279 => 2,
+        0x27a => 1, // animation tracks
+        0x380 => 7,
+        0x381 => 3, // analog clock
+        0x390 | 0x392 | 0x3a1 => 0,
+        0x391 => 1,
+        0x3a0 => 5, // particles
+        _ => return None,
+    })
+}
+
 impl State {
     pub fn pop(&mut self) -> Result<Value, EngineError> {
         self.stack
@@ -213,20 +235,75 @@ impl MahoyoRuntime {
                 let reason = s.text()?;
                 return Err(s.error(reason));
             }
-            0x10e | 0x128 | 0x158 | 0x228 => {
+            0x10e | 0x128 | 0x138 | 0x158 | 0x228 => {
                 let value = s.pop()?;
-                tracing::debug!(op, ?value, "system and progress metadata");
-            }
-            0x131 => s.stack.push(Value::Word(0)),
-            0x152 => {
-                let _duration = s.word()?;
-                s.close_window();
+                tracing::debug!(op, ?value, "save, progress or presentation metadata");
             }
             0x110 => {
-                let [ms, policy, _mode] = s.words()?;
-                s.timer(ms, None, policy == 0);
+                let [ms, policy, mode] = s.words()?;
+                let elapsed = if mode == 1 {
+                    s.wait_age.as_millis().min(i32::MAX as u128) as i32
+                } else {
+                    0
+                };
+                s.timer(ms.saturating_sub(elapsed), None, policy == 0);
             }
-            0x12a => s.page = s.word()?,
+            0x111 => {
+                let [ms, fallback] = s.words()?;
+                s.timer(if ms < 0 { fallback } else { ms }, None, true);
+            }
+            0x112 => s.wait_age = Duration::ZERO,
+            0x118 | 0x120 => {
+                self.skip = false;
+                s.auto = false;
+                s.restricted = op == 0x120;
+            }
+            0x121 => {
+                s.restricted = false;
+                s.skip_target = None;
+            }
+            0x122 => {
+                let [region, offset] = s.words()?;
+                self.state.skip_target = if region < 0 {
+                    None
+                } else {
+                    Some(self.target(offset)?)
+                };
+            }
+            0x12a => {
+                s.page = s.word()?;
+                s.flags.insert(0x462, s.page);
+            }
+            0x12f => s.stack.push(Value::Word(match s.language {
+                Language::Ja => 0,
+                Language::En => 1,
+                Language::ZhHans => 2,
+                Language::ZhHant => 3,
+            })),
+            0x130 => s
+                .stack
+                .push(Value::Word(s.flags.get(&24).copied().unwrap_or(0))),
+            0x131 => s.stack.push(Value::Word(0)),
+            0x13c => {
+                let chapter = s.word()?;
+                if matches!(chapter, 1 | 8 | 9) {
+                    *s.flags.entry(1280 + 26).or_default() |= 1 << chapter;
+                }
+                // The host has no separate intermission menu. Continue into the authored jump.
+                tracing::debug!(chapter, "teatime intermission");
+            }
+            0x14b => {} // Clear italic carry. Text snapshots already start unstyled.
+            0x152 | 0x153 => {
+                let _duration = s.word()?;
+                if op == 0x152 {
+                    s.close_window();
+                }
+            }
+            0x154 => {
+                if s.word()? == 0 {
+                    s.close_window();
+                }
+            }
             0x140 => self.message(media)?,
             0x141 => {
                 s.message_count = 0;
@@ -239,20 +316,24 @@ impl MahoyoRuntime {
                 let label = s.text()?;
                 s.rows.push((label, value));
             }
-            0x161 => {
+            0x161 | 0x164 => {
                 let dest = s.address()?;
                 let _control = s.words::<2>()?;
-                if s.rows.is_empty() {
+                if op == 0x164 {
+                    self.portrait_choices()?;
+                } else if s.rows.is_empty() {
                     return Err(s.error("SELD without choice rows"));
                 }
-                s.wait = Wait::Choice(dest);
+                self.state.wait = Wait::Choice(dest);
                 self.localize(self.language())?;
             }
             0x162 => {
                 let addr = s.address()?;
                 let targets = s.words::<19>()?;
                 let selector = s.flags.get(&addr).copied().unwrap_or_default();
-                if let Some(&offset) = targets.get(selector as usize) {
+                if let Some(&offset) = targets.get(selector as usize)
+                    && offset >= 0
+                {
                     next = self.target(offset)?;
                 }
             }
@@ -260,6 +341,7 @@ impl MahoyoRuntime {
                 let [slot, gain, repeat, fade, _old_fade] = s.words()?;
                 let fade_ms = fade.max(0) as u32;
                 if !(1..66).contains(&slot) {
+                    s.active_bgm = None;
                     media.push(MediaCommand::StopBgm { fade_ms });
                 } else {
                     let asset = self
@@ -267,17 +349,23 @@ impl MahoyoRuntime {
                         .as_ref()
                         .ok_or_else(|| s.error("no BGM table"))?
                         .music_id(slot)?;
+                    let volume = gain.clamp(0, 100) as f32 / 100.;
+                    s.active_bgm = Some((asset.clone(), repeat != 0, volume));
                     media.push(MediaCommand::PlayBgm {
                         asset,
                         loop_audio: repeat != 0,
-                        volume: gain.clamp(0, 100) as f32 / 100.,
+                        volume,
                         fade_ms,
                     });
                 }
             }
-            0x184 => media.push(MediaCommand::StopBgm { fade_ms: 400 }),
+            0x184 => {
+                s.active_bgm = None;
+                media.push(MediaCommand::StopBgm { fade_ms: 400 });
+            }
             0x185 => {
                 let [_, ms, wait] = s.words()?;
+                s.active_bgm = None;
                 media.push(MediaCommand::StopBgm {
                     fade_ms: ms.max(0) as u32,
                 });
@@ -317,7 +405,7 @@ impl MahoyoRuntime {
                 };
                 s.request_se(channel, MediaCommand::StopSe { channel }, delay, media);
             }
-            0x1a0 => {
+            0x1a0 | 0x1a8 => {
                 let asset = audio_id(s.text()?);
                 let _control = s.word()?;
                 s.pending_voice = Some(asset);
@@ -352,7 +440,7 @@ impl MahoyoRuntime {
             0x201 => {
                 s.words::<6>()?;
             }
-            0x220..=0x222 => {
+            0x220..=0x223 => {
                 // Preload hints. Rendering already loads on demand.
                 let n = match op {
                     0x220 => 6,
@@ -363,30 +451,19 @@ impl MahoyoRuntime {
                     s.pop()?;
                 }
             }
-            0x186 | 0x196 | 0x254 | 0x257 | 0x259 | 0x270 | 0x272 | 0x278 | 0x341
-                if !self.strict =>
-            {
-                // Known non-blocking ramps, noise, pulse, shake and keyframe effects.
-                let count = match op {
-                    0x186 => 3,
-                    0x196 => 6,
-                    0x254 | 0x257 => 2,
-                    0x259 | 0x270 => 7,
-                    0x278 => 5,
-                    0x272 | 0x341 => 1,
-                    _ => unreachable!(),
-                };
-                for _ in 0..count {
-                    s.pop()?;
+            0x270 | 0x272 | 0x274 | 0x340 | 0x341 => s.shake(op)?,
+            0x300 => {
+                let filter = s.word()?;
+                if filter != 0 {
+                    return Err(s.error("unsupported global filter"));
                 }
-                tracing::debug!(script=%s.scene.script_name,pc,opcode=format_args!("{op:#x}"),"deferred effect");
             }
             0x240 | 0x242 => self.show_layer(op == 0x242)?,
             0x241 => {
                 let slot = s.word()?;
                 s.clear_slot(slot);
             }
-            0x243 | 0x246 => s.motion(op)?,
+            0x243 | 0x244 | 0x246 => s.motion(op)?,
             0x245 | 0x247 => {
                 let [slot, start, end, ms, _curve] = s.words()?;
                 if op == 0x247 {
@@ -421,12 +498,7 @@ impl MahoyoRuntime {
             0x252 => {
                 let [id, mode, _, _] = s.words()?;
                 if let Ok(l) = s.slot(id) {
-                    l.blend = match mode {
-                        1 | 11 => BlendMode::Add,
-                        2 | 7 => BlendMode::Multiply,
-                        3 | 13 => BlendMode::Screen,
-                        _ => BlendMode::Normal,
-                    };
+                    l.blend = crate::stage::blend(mode);
                 }
             }
             0x253 => {
@@ -479,11 +551,20 @@ impl MahoyoRuntime {
                 }
             }
             _ => {
-                return Err(EngineError::UnimplementedOpcode {
-                    script: s.scene.script_name.clone(),
-                    pc,
-                    opcode: op as u16,
-                });
+                if !self.strict
+                    && let Some(arity) = deferred_arity(op)
+                {
+                    for _ in 0..arity {
+                        s.pop()?;
+                    }
+                    tracing::debug!(script=%s.scene.script_name,pc,opcode=format_args!("{op:#x}"),"deferred effect");
+                } else {
+                    return Err(EngineError::UnimplementedOpcode {
+                        script: s.scene.script_name.clone(),
+                        pc,
+                        opcode: op as u16,
+                    });
+                }
             }
         }
         self.state.scene.pc = next;

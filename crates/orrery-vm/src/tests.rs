@@ -456,9 +456,7 @@ fn steam_chapter_one() {
                     music.insert(asset);
                 }
                 MediaCommand::PlayMovie { asset } => {
-                    let bytes = source.read_bytes(&asset).unwrap();
-                    assert_eq!(&bytes[4..8], b"ftyp");
-                    eprintln!("movie {asset}: {} bytes", bytes.len());
+                    check_movie_slice(&source, &asset);
                     movies.push(asset);
                 }
                 _ => {}
@@ -544,7 +542,7 @@ fn steam_chapter_one() {
         let mut op =
             MahoyoRuntime::from_steam_script(source.clone(), lang, Some("OPENING")).unwrap();
         let start = frame(&mut op, 501, &[]);
-        assert!(source.exists(&movie));
+        check_movie_slice(&source, &movie);
         assert_eq!(start.scene.active_movie.as_ref(), Some(&movie));
         let skip = frame(&mut op, 0, &[MovieFinished(movie)]);
         assert_eq!(skip.scene.script_name, "1_2.chs");
@@ -606,10 +604,10 @@ fn stage_position_and_scale_tween_concurrently() {
 
 #[test]
 fn deferred_effect_preserves_stack_and_strict_mode_reports_it() {
-    let mut vm = raw_vm(&[0, 17, 0, 0, 0x341, 9, 1, 0x1b]);
+    let mut vm = raw_vm(&[0, 17, 0, 0, 0x391, 9, 1, 0x1b]);
     assert!(matches!(
         vm.step(Duration::ZERO, &[]),
-        Err(EngineError::UnimplementedOpcode { opcode: 0x341, .. })
+        Err(EngineError::UnimplementedOpcode { opcode: 0x391, .. })
     ));
     vm.set_strict_opcodes(false);
     assert_eq!(frame(&mut vm, 0, &[]).status, RunStatus::Finished);
@@ -641,4 +639,302 @@ fn delayed_se_stop_runs_once_and_new_request_supersedes_it() {
     ]);
     assert_eq!(frame(&mut vm, 0, &[]).media, [stop]);
     assert!(frame(&mut vm, 120, &[]).media.is_empty());
+}
+
+fn check_movie_slice(source: &orrery_assets::SteamAssetSource, id: &AssetId) {
+    use std::io::{Read, Seek, SeekFrom};
+    let slice = source.open_slice(id).unwrap();
+    let archive = if id.as_str() == "logo.mp4" {
+        "data00400.hfa"
+    } else {
+        "data02900.hfa"
+    };
+    assert!(slice.path.ends_with(archive));
+    let mut file = std::fs::File::open(&slice.path).unwrap();
+    assert!(slice.offset + slice.len <= file.metadata().unwrap().len());
+    file.seek(SeekFrom::Start(slice.offset)).unwrap();
+    let mut header = [0; 36];
+    file.take(slice.len).read_exact(&mut header).unwrap();
+    assert_eq!(&header[4..8], b"ftyp");
+    let next = u32::from_be_bytes(header[..4].try_into().unwrap()) as usize;
+    assert_eq!(&header[next + 4..next + 8], b"moov");
+    eprintln!("{id} {archive} offset={} bytes={}", slice.offset, slice.len);
+}
+
+#[test]
+#[ignore = "needs the user's original Steam 1.1 install"]
+fn steam_corpus() {
+    use orrery_assets::SteamAssetSource;
+    use std::{
+        collections::{BTreeMap, BTreeSet},
+        sync::Arc,
+    };
+    let source =
+        Arc::new(SteamAssetSource::open("/Users/sober/Games/WITCH ON THE HOLY NIGHT").unwrap());
+    let mut counts = BTreeMap::new();
+    let mut executed = BTreeSet::new();
+    let mut choices = 0;
+    let mut named = 0;
+    let mut voices = 0;
+    let mut path = vec![String::from("start_script.chs")];
+    let mut lines = 0;
+    let mut white = 0;
+    let mut black = 0;
+    let mut shakes = 0;
+    assert_eq!(source.script_names().count(), 250);
+    for name in source.script_names() {
+        let main = name == "start_script.chs";
+        let mut vm = MahoyoRuntime::from_steam_script(
+            source.clone(),
+            Language::ZhHans,
+            (!main).then_some(name),
+        )
+        .unwrap();
+        for (pc, ins) in vm.script.instructions().iter().enumerate() {
+            *counts.entry(ins.opcode()).or_insert(0usize) += 1;
+            if matches!(ins.opcode(), 0x1a0 | 0x1a8) {
+                let voice = vm.script.string(&vm.script.instructions()[pc - 1]).unwrap();
+                voices += 1;
+                if crate::dialogue::speaker(&AssetId::new(voice), Language::ZhHans).is_some() {
+                    named += 1;
+                }
+            }
+        }
+        // Follow the entire default route, and independently run every other
+        // entry to its first transfer or termination. Do not loop through WIK.
+        let mut events = Vec::new();
+        let mut budget = if main { 100000 } else { 5000 };
+        loop {
+            let scene = &vm.state.scene;
+            assert!(
+                budget > 0,
+                "stalled in {} pc {}",
+                scene.script_name,
+                scene.pc
+            );
+            budget -= 1;
+            let out = vm
+                .step(Duration::from_secs(60), &events)
+                .unwrap_or_else(|e| panic!("{name}: {e}"));
+            assert!(
+                vm.state.stack.is_empty(),
+                "stack imbalance {name} pc {}",
+                out.scene.pc
+            );
+            if main {
+                let overlay = out.scene.fade_overlay;
+                white += usize::from(overlay.a > 0. && overlay.r == 1.);
+                black += usize::from(overlay.a > 0. && overlay.r == 0.);
+                shakes += usize::from(!vm.state.shakes.is_empty());
+                if path.last() != Some(&out.scene.script_name) {
+                    path.push(out.scene.script_name.clone());
+                }
+            } else if out.scene.script_name != name {
+                break;
+            }
+            events.clear();
+            match out.status {
+                RunStatus::WaitingForInput => {
+                    if main {
+                        lines += 1;
+                    }
+                    events.push(Advance);
+                }
+                RunStatus::WaitingForChoice => {
+                    choices += 1;
+                    if matches!(name, "wik_select_v.chs" | "wik_select_y.chs") {
+                        assert_eq!(out.scene.choices.len(), 14);
+                        let portraits = out
+                            .scene
+                            .layers
+                            .iter()
+                            .filter(|l| l.id.0 >= 64)
+                            .collect::<Vec<_>>();
+                        assert_eq!(portraits.len(), 14);
+                        if name == "wik_select_v.chs" {
+                            for layer in portraits {
+                                source.load_image(&layer.texture).unwrap();
+                            }
+                        }
+                        events.push(SelectChoice(2));
+                    } else {
+                        assert!(!out.scene.choices.is_empty());
+                        events.push(SelectChoice(0));
+                    }
+                }
+                RunStatus::PlayingMovie => {
+                    events.push(MovieFinished(out.scene.active_movie.unwrap()))
+                }
+                RunStatus::Finished => {
+                    assert!(
+                        !out.scene
+                            .dialogue
+                            .is_some_and(|d| d.speaker.as_deref() == Some("CHS")),
+                        "unknown {name} pc {}",
+                        out.scene.pc
+                    );
+                    break;
+                }
+                RunStatus::Running => {}
+            }
+        }
+        executed.extend(vm.executed);
+    }
+    let unvisited = counts
+        .keys()
+        .copied()
+        .filter(|op| !executed.contains(op))
+        .collect::<Vec<_>>();
+    let deferred = counts
+        .iter()
+        .filter(|(op, _)| crate::opcodes::deferred_arity(**op).is_some())
+        .collect::<Vec<_>>();
+    eprintln!(
+        "Main route: {} scripts, {} messages, last {:?}, {white} white, {black} black, {shakes} shaking snapshots",
+        path.len(),
+        lines,
+        path.last()
+    );
+    eprintln!(
+        "{} scripts, {} opcodes, {} instructions, {} executed kinds, unvisited {unvisited:x?}, {} deferred kinds ({} instructions); {choices} choices, {named}/{voices} named voice requests",
+        source.script_names().count(),
+        counts.len(),
+        counts.values().sum::<usize>(),
+        executed.len(),
+        deferred.len(),
+        deferred.iter().map(|(_, n)| **n).sum::<usize>()
+    );
+    assert_eq!(counts.len(), 106);
+    assert!(white > 0 && black > 0 && shakes > 0 && lines > 16000);
+    assert!(unvisited.iter().all(|op| matches!(op, 0xf9 | 0x12c)));
+    assert!(choices >= 25 && named > 8500);
+    for chapter in [
+        "1_3.chs",
+        "2_5.chs",
+        "3_1.chs",
+        "5b_16.chs",
+        "c_15.chs",
+        "d_9.chs",
+        "staffroll.chs",
+    ] {
+        assert!(path.iter().any(|n| n == chapter), "didn't reach {chapter}");
+    }
+}
+
+#[test]
+fn speaker_families_are_localized_without_guessing_ambient_voices() {
+    use crate::dialogue::speaker;
+    for prefix in [
+        "a10", "a11", "a20", "a21", "a30", "a40", "a50", "b10", "b11", "b20", "b30", "b40", "b41",
+        "b50", "b60", "b70", "b80", "b81", "b90", "ba0",
+    ] {
+        let voice = AssetId::new(format!("{prefix}_test.hw"));
+        for lang in Language::all() {
+            assert!(speaker(&voice, lang).is_some());
+        }
+    }
+    let voice = AssetId::new("data.hfa/B70_TEST.HW");
+    assert_eq!(
+        Language::all().map(|lang| speaker(&voice, lang).unwrap()),
+        ["鳶丸", "Tobimaru", "鸢丸", "鳶丸"]
+    );
+    assert_eq!(speaker(&AssetId::new("x80_test.hw"), Language::Ja), None);
+}
+
+#[test]
+fn centered_solids_fade_once_above_the_scene() {
+    for (name, color) in [
+        ("white", ColorRgba::WHITE),
+        ("img2376", ColorRgba::WHITE),
+        ("img0408", ColorRgba::BLACK),
+    ] {
+        let mut vm = vm(&format!(
+            "_STCH(0,sky);_STCH(1,{name},960,540,1000,255,2,,CC);_STGS(1,255,0,800,0);_STCF(1,8);_MSAD(end);"
+        ));
+        let mid = frame(&mut vm, 400, &[]).scene;
+        assert_eq!(mid.fade_overlay, ColorRgba { a: 0.5, ..color });
+        assert!(!mid.layers[1].visible && vm.state.scene.layers[1].visible);
+        assert_eq!(frame(&mut vm, 400, &[]).scene.fade_overlay.a, 0.);
+    }
+}
+
+#[test]
+fn steam_compositing_modes_and_relative_motion() {
+    for (id, mode) in [
+        (1, BlendMode::Add),
+        (11, BlendMode::Add),
+        (7, BlendMode::Multiply),
+        (21, BlendMode::Multiply),
+        (9, BlendMode::Screen),
+        (23, BlendMode::Screen),
+        (0, BlendMode::Normal),
+    ] {
+        let mut vm = vm(&format!(
+            "_STCH(1,light,20,30);_STBR(1,{id});_STCL(1,1,-4,6,200,0,CC);_STCF(1,1);_MSAD(end);"
+        ));
+        let mid = frame(&mut vm, 100, &[]);
+        let l = &mid.scene.layers[0];
+        assert_eq!(l.blend, mode);
+        assert_eq!((l.transform.x, l.transform.y), (12., 42.));
+        assert_eq!(frame(&mut vm, 100, &[]).scene.layers[0].transform.x, 4.);
+    }
+}
+
+#[test]
+fn shakes_are_frame_partition_independent_and_do_not_drift() {
+    let mut vm = vm(
+        "_STCH(1,a,10,10);_STCH(2,b,10,10);_SHOK(10,5,100,3);_STQK(2,4,0,100,200,50,2);_WTTM(500,1);_MSAD(end);",
+    );
+    let start = frame(&mut vm, 25, &[]).scene;
+    assert_ne!(start.layers[0].transform.x, 10.);
+    assert_eq!(start.layers[0].transform, start.layers[1].transform);
+    let save = vm.save_state().unwrap();
+    let at75 = frame(&mut vm, 50, &[]).scene;
+    assert_ne!(at75.layers[0].transform.x, at75.layers[1].transform.x);
+    assert_eq!(vm.current_snapshot(), at75);
+    vm.load_state(&save).unwrap();
+    frame(&mut vm, 30, &[]);
+    assert_eq!(frame(&mut vm, 20, &[]).scene, at75);
+    let end = frame(&mut vm, 225, &[]).scene;
+    assert!(vm.state.shakes.is_empty());
+    for l in end.layers {
+        assert_eq!((l.transform.x, l.transform.y), (10., 10.));
+    }
+}
+
+#[test]
+fn indefinite_quakes_stop_independently() {
+    let mut vm = vm(
+        "_STCH(1,a,10,10);_SHOK(0,8,100,-3);_STQK(1,8,0,100,-1,0,2);_WTTM(125,1);_STQS(-1);_WTTM(100,1);_SHAF();_MSAD(end);",
+    );
+    let x = frame(&mut vm, 25, &[]).scene.layers[0].transform.x;
+    assert_ne!(x, 10.);
+    let global = frame(&mut vm, 100, &[]).scene.layers[0].transform;
+    assert_eq!(global.x, 10.);
+    assert!(global.y < 10.);
+    assert_eq!(frame(&mut vm, 100, &[]).scene.layers[0].transform.y, 10.);
+}
+
+#[test]
+fn wait_baseline_language_and_replay_predicates() {
+    let mut runtime = raw_vm(&[
+        0x112, 0, 0, 0, 1, 0, 60, 0x110, 0, 1, 0, 1, 0, 100, 0x110, 0x12f, 9, 0, 0x130, 9, 1,
+        0x12c, 0x1b,
+    ]);
+    runtime.state.flags.insert(24, 1);
+    assert_eq!(
+        frame(&mut runtime, 99, &[SetLanguage(Language::ZhHant)]).status,
+        RunStatus::Running
+    );
+    assert_eq!(frame(&mut runtime, 1, &[]).status, RunStatus::Finished);
+    assert_eq!(runtime.state.registers[&0], 3);
+    assert_eq!(runtime.state.registers[&1], 1);
+    let mut error = raw_vm(&[0xf9, 0x1b]);
+    error
+        .state
+        .stack
+        .push(crate::vm::Value::Text("bad entry".to_string()));
+    assert!(
+        matches!(error.step(Duration::ZERO,&[]),Err(EngineError::Script{message,..}) if message=="bad entry")
+    );
 }

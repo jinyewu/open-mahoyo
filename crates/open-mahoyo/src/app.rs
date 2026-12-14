@@ -8,7 +8,7 @@ use crate::state::{
     KeyBindings, LauncherModel, PauseModel, SaveSlotInfo,
 };
 use crate::steam::SteamPresence;
-use crate::storage;
+use crate::storage::{self, ProgressState};
 use mahoyo_assets::{SteamAssetSource, SyntheticAssetSource};
 use mahoyo_core::{
     AssetId, AssetSource, BlendMode, ColorRgba, Engine, FrameOutput, InputEvent, Language, Layer,
@@ -18,7 +18,6 @@ use mahoyo_media::{Bus, MediaPlayer};
 use mahoyo_render::{FrameStatus, Renderer};
 use mahoyo_text::{DialogueRenderer, UiFrame, UiMessage, hit_test_choice, sanitize_hunex_text};
 use mahoyo_vm::{DemoEngine, MahoyoRuntime};
-use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -65,6 +64,7 @@ pub struct RunOptions {
 struct PlaySession {
     engine: Box<dyn Engine>,
     assets: Arc<dyn AssetSource>,
+    steam_source: Option<Arc<SteamAssetSource>>,
     media: MediaPlayer,
     out: FrameOutput,
     pending: Vec<InputEvent>,
@@ -75,8 +75,12 @@ struct PlaySession {
     halted: bool,
     show_hint: bool,
     hide_ui: bool,
+    skip_held: bool,
+    skip_speed: u8,
     backlog: Vec<BacklogRecord>,
     backlog_open: bool,
+    backlog_view_chapter: Option<String>,
+    backlog_view_entries: Vec<BacklogRecord>,
     scroll_accum: f32,
     last_logged_key: Option<(String, usize)>,
     last_unlocked_script: String,
@@ -104,7 +108,8 @@ struct App {
     launcher_logo_img: Option<RgbaImage>,
     artwork_dirty: bool,
     chapters: Vec<ChapterEntry>,
-    unlocked_chapters: HashSet<String>,
+    progress: ProgressState,
+    progress_dirty: bool,
     last_secondary_language: Language,
     slots: Vec<Option<SaveSlotInfo>>,
     has_auto_save: bool,
@@ -138,7 +143,7 @@ pub fn run(mode: LaunchMode, opts: RunOptions) -> Result<(), String> {
     }
 
     let last_secondary_language = config.secondary_language.unwrap_or(Language::Ja);
-    let unlocked_chapters = storage::load_progress();
+    let progress = storage::load_progress_state();
     let mut app = App {
         config,
         opts,
@@ -154,7 +159,8 @@ pub fn run(mode: LaunchMode, opts: RunOptions) -> Result<(), String> {
         launcher_logo_img: None,
         artwork_dirty: true,
         chapters: Vec::new(),
-        unlocked_chapters,
+        progress,
+        progress_dirty: false,
         last_secondary_language,
         slots: Vec::new(),
         has_auto_save: false,
@@ -352,16 +358,21 @@ impl App {
         }
 
         let scene = engine.current_snapshot();
-        storage::unlock_chapter_for_script(&mut self.unlocked_chapters, &scene.script_name);
+        storage::unlock_chapter_for_script(&mut self.progress, &scene.script_name);
         let initial_script = scene.script_name.clone();
-        let last_logged_key = restored_backlog
-            .last()
-            .map(|e| (e.script_name.clone(), e.pc));
+        let last_logged_key = dialogue_pos_from(&scene, &restored_backlog);
+        if let Some((script, pc)) = last_logged_key.as_ref()
+            && storage::record_chapter_progress(&mut self.progress, script, *pc)
+        {
+            self.progress_dirty = true;
+        }
+        let steam_source = Arc::clone(&source);
         let assets: Arc<dyn AssetSource> = source;
         let media = self.new_media(Arc::clone(&assets));
         let mut play = PlaySession {
             engine: Box::new(engine),
             assets,
+            steam_source: Some(steam_source),
             media,
             out: FrameOutput {
                 scene,
@@ -378,8 +389,12 @@ impl App {
             halted: false,
             show_hint: false,
             hide_ui: false,
+            skip_held: false,
+            skip_speed: 0,
             backlog: restored_backlog,
             backlog_open: false,
+            backlog_view_chapter: None,
+            backlog_view_entries: Vec::new(),
             scroll_accum: 0.0,
             last_logged_key,
             last_unlocked_script: initial_script,
@@ -418,6 +433,7 @@ impl App {
         self.play = Some(PlaySession {
             engine: Box::new(engine),
             assets,
+            steam_source: None,
             media,
             out: FrameOutput {
                 scene,
@@ -434,8 +450,12 @@ impl App {
             halted: false,
             show_hint: false,
             hide_ui: false,
+            skip_held: false,
+            skip_speed: 0,
             backlog: Vec::new(),
             backlog_open: false,
+            backlog_view_chapter: None,
+            backlog_view_entries: Vec::new(),
             scroll_accum: 0.0,
             last_logged_key: None,
             last_unlocked_script: String::new(),
@@ -449,7 +469,17 @@ impl App {
         });
     }
 
+    fn flush_progress_if_dirty(&mut self) {
+        if self.progress_dirty {
+            if let Err(err) = storage::save_progress_state(&self.progress) {
+                warn!(%err, "failed to save progress.json");
+            }
+            self.progress_dirty = false;
+        }
+    }
+
     fn auto_save_on_exit(&mut self) {
+        self.flush_progress_if_dirty();
         let Some(play) = self.play.as_mut() else {
             return;
         };
@@ -471,7 +501,9 @@ impl App {
         {
             let info = storage::build_slot_info(0, &play.out.scene, self.config.language);
             let _ = storage::write_auto_save_meta(&info);
-            let _ = storage::write_backlog(path, &play.backlog);
+            if let Err(err) = storage::write_backlog(path, &play.backlog) {
+                warn!(%err, path = %path.display(), "failed to write auto-save backlog");
+            }
             info!(path = %path.display(), "auto-saved on exit");
         }
     }
@@ -636,10 +668,12 @@ impl App {
                                         self.config.language,
                                     );
                                     storage::write_slot_save(slot, &bytes, &info)?;
-                                    let _ = storage::write_backlog(
+                                    if let Err(err) = storage::write_backlog(
                                         &storage::slot_save_path(slot),
                                         &play.backlog,
-                                    );
+                                    ) {
+                                        warn!(%err, slot, "failed to write slot backlog");
+                                    }
                                     Ok(())
                                 })
                         }
@@ -648,6 +682,7 @@ impl App {
                     };
                     match result {
                         Ok(()) => {
+                            self.flush_progress_if_dirty();
                             self.refresh_saves();
                             self.status_message = Some(format!("Saved to slot {slot:02}"));
                         }
@@ -697,10 +732,13 @@ impl App {
                         play.accumulator = Duration::ZERO;
                     }
                 }
+                GuiAction::SelectBacklogChapter(chapter) => {
+                    self.load_backlog_view_chapter(&chapter);
+                }
                 GuiAction::ReplayBacklogVoice(idx) => {
                     if let Some(play) = self.play.as_mut()
                         && let Some(voice) = play
-                            .backlog
+                            .backlog_view_entries
                             .get(idx)
                             .and_then(|e| e.voice_id.as_ref())
                             .cloned()
@@ -765,14 +803,16 @@ impl App {
                     }
                 }
                 let restored = storage::load_backlog(&storage::slot_save_path(slot));
-                play.last_logged_key = restored.last().map(|e| (e.script_name.clone(), e.pc));
-                play.backlog = restored;
                 play.out.scene = play.engine.current_snapshot();
+                play.last_logged_key = dialogue_pos_from(&play.out.scene, &restored);
+                play.backlog = restored;
                 play.last_unlocked_script = play.out.scene.script_name.clone();
-                storage::unlock_chapter_for_script(
-                    &mut self.unlocked_chapters,
-                    &play.out.scene.script_name,
-                );
+                storage::unlock_chapter_for_script(&mut self.progress, &play.out.scene.script_name);
+                if let Some((script, pc)) = play.last_logged_key.as_ref()
+                    && storage::record_chapter_progress(&mut self.progress, script, *pc)
+                {
+                    self.progress_dirty = true;
+                }
                 play.pending.push(InputEvent::SetSecondaryLanguage(
                     self.config.secondary_language,
                 ));
@@ -795,19 +835,177 @@ impl App {
         }
     }
 
-    fn jump_to_backlog(&mut self, idx: usize) {
+    fn open_backlog_view(&mut self) {
+        self.flush_progress_if_dirty();
+        let chapter = {
+            let Some(play) = self.play.as_mut() else {
+                return;
+            };
+            if play.out.status == RunStatus::PlayingMovie {
+                return;
+            }
+            play.backlog_open = true;
+            play.scroll_accum = 0.0;
+            play.skip_held = false;
+            play.pending.push(InputEvent::SkipHeld(false));
+
+            storage::chapter_entry_for_script(&play.out.scene.script_name)
+                .map(|c| c.script.to_owned())
+        };
+        if let Some(ch) = chapter {
+            self.load_backlog_view_chapter(&ch);
+        } else if let Some(play) = self.play.as_mut() {
+            let entries = play.backlog.clone();
+            let len = entries.len();
+            play.backlog_view_chapter = None;
+            play.backlog_view_entries = entries;
+            if let Some(gui) = &mut self.gui {
+                gui.open_backlog(len);
+            }
+        }
+    }
+
+    fn load_backlog_view_chapter(&mut self, chapter_script: &str) {
+        let lang = self.config.language;
+        let sec_lang = self.config.secondary_language;
         let Some(play) = self.play.as_mut() else {
             return;
         };
-        let Some(snapshot) = play
-            .backlog
-            .get(idx)
-            .and_then(|e| e.snapshot.as_ref())
-            .cloned()
-        else {
+
+        let recorded_for_chapter = |backlog: &[BacklogRecord]| -> Vec<BacklogRecord> {
+            backlog
+                .iter()
+                .filter(|e| storage::script_belongs_to_chapter(&e.script_name, chapter_script))
+                .cloned()
+                .collect()
+        };
+
+        let entries = if !play.is_demo
+            && let Some(source) = play.steam_source.as_ref().map(Arc::clone)
+        {
+            let is_active_chapter =
+                storage::script_belongs_to_chapter(&play.out.scene.script_name, chapter_script);
+            let cutoff: Option<Option<(String, usize)>> = if is_active_chapter {
+                let active_pos = play
+                    .last_logged_key
+                    .as_ref()
+                    .filter(|(s, _)| storage::script_belongs_to_chapter(s, chapter_script))
+                    .cloned()
+                    .or_else(|| {
+                        play.out
+                            .scene
+                            .dialogue
+                            .as_ref()
+                            .filter(|d| !sanitize_hunex_text(&d.text).trim().is_empty())
+                            .map(|_| (play.out.scene.script_name.clone(), play.out.scene.pc))
+                    })
+                    .or_else(|| self.progress.chapter_progress.get(chapter_script).cloned());
+                active_pos.map(Some)
+            } else if storage::has_later_unlocked_chapter(&self.progress.unlocked, chapter_script) {
+                Some(None)
+            } else {
+                self.progress
+                    .chapter_progress
+                    .get(chapter_script)
+                    .cloned()
+                    .map(Some)
+            };
+
+            if let Some(stop_at) = cutoff {
+                let stop_ref = stop_at.as_ref().map(|(s, p)| (s.as_str(), *p));
+                match MahoyoRuntime::collect_chapter_dialogue(
+                    source,
+                    chapter_script,
+                    lang,
+                    sec_lang,
+                    |s| storage::script_belongs_to_chapter(s, chapter_script),
+                    stop_ref,
+                ) {
+                    Ok((lines, reached_stop)) if reached_stop && !lines.is_empty() => {
+                        let chapter_label = storage::chapter_label_for_script(chapter_script, lang);
+                        lines
+                            .into_iter()
+                            .map(|line| {
+                                let existing_snap = play
+                                    .backlog
+                                    .iter()
+                                    .rev()
+                                    .find(|b| {
+                                        b.script_name.eq_ignore_ascii_case(&line.script_name)
+                                            && b.pc == line.pc
+                                    })
+                                    .and_then(|b| b.snapshot.clone());
+                                BacklogRecord {
+                                    script_name: line.script_name,
+                                    chapter_label: chapter_label.clone(),
+                                    pc: line.pc,
+                                    speaker: line.speaker,
+                                    text: sanitize_hunex_text(&line.text),
+                                    language: line.language,
+                                    secondary_text: line
+                                        .secondary_text
+                                        .as_deref()
+                                        .map(sanitize_hunex_text)
+                                        .filter(|t| !t.trim().is_empty()),
+                                    secondary_language: line.secondary_language,
+                                    voice_id: line.voice_id.map(|v| v.as_str().to_owned()),
+                                    snapshot: existing_snap,
+                                }
+                            })
+                            .collect()
+                    }
+                    _ => recorded_for_chapter(&play.backlog),
+                }
+            } else {
+                recorded_for_chapter(&play.backlog)
+            }
+        } else {
+            play.backlog.clone()
+        };
+
+        let len = entries.len();
+        play.backlog_view_chapter = Some(chapter_script.to_owned());
+        play.backlog_view_entries = entries;
+        if let Some(gui) = &mut self.gui {
+            gui.open_backlog(len);
+        }
+    }
+
+    fn jump_to_backlog(&mut self, idx: usize) {
+        let lang = self.config.language;
+        let sec_lang = self.config.secondary_language;
+        let Some(play) = self.play.as_mut() else {
             return;
         };
-        match play.engine.load_state(snapshot.as_bytes()) {
+        let Some(entry) = play.backlog_view_entries.get(idx).cloned() else {
+            return;
+        };
+        let snapshot_bytes = if let Some(snap) = entry.snapshot.as_ref() {
+            Ok(snap.as_bytes().to_vec())
+        } else if let Some(source) = play.steam_source.as_ref().map(Arc::clone) {
+            let start_script = storage::chapter_entry_for_script(&entry.script_name)
+                .map(|c| c.script)
+                .unwrap_or(entry.script_name.as_str());
+            MahoyoRuntime::fast_forward_to(
+                source,
+                start_script,
+                &entry.script_name,
+                entry.pc,
+                lang,
+                sec_lang,
+            )
+            .map_err(|e| e.to_string())
+        } else {
+            Err("no snapshot available for this backlog entry".into())
+        };
+        let bytes = match snapshot_bytes {
+            Ok(b) => b,
+            Err(err) => {
+                error!(%err, idx, "backlog jump failed");
+                return;
+            }
+        };
+        match play.engine.load_state(&bytes) {
             Ok(()) => {
                 play.media.apply(&[
                     MediaCommand::StopVoice,
@@ -817,22 +1015,25 @@ impl App {
                 if let Some(r) = &mut self.renderer {
                     r.clear_video_frame();
                 }
-                play.backlog.truncate(idx + 1);
-                play.last_logged_key = play.backlog.last().map(|e| (e.script_name.clone(), e.pc));
+                if let Some(pos) = play.backlog.iter().rposition(|b| {
+                    b.script_name.eq_ignore_ascii_case(&entry.script_name) && b.pc == entry.pc
+                }) {
+                    play.backlog.truncate(pos + 1);
+                } else {
+                    let start = (idx + 1).saturating_sub(MAX_BACKLOG);
+                    play.backlog = play.backlog_view_entries[start..=idx].to_vec();
+                }
                 play.out.scene = play.engine.current_snapshot();
+                play.last_logged_key = dialogue_pos_from(&play.out.scene, &play.backlog);
                 play.last_unlocked_script = play.out.scene.script_name.clone();
-                storage::unlock_chapter_for_script(
-                    &mut self.unlocked_chapters,
-                    &play.out.scene.script_name,
-                );
+                storage::unlock_chapter_for_script(&mut self.progress, &play.out.scene.script_name);
+                play.pending.push(InputEvent::SetLanguage(lang));
                 play.pending
-                    .push(InputEvent::SetLanguage(self.config.language));
-                play.pending.push(InputEvent::SetSecondaryLanguage(
-                    self.config.secondary_language,
-                ));
+                    .push(InputEvent::SetSecondaryLanguage(sec_lang));
                 play.auto_save_dirty = true;
                 play.halted = false;
                 play.hovered = None;
+                play.skip_held = false;
                 play.backlog_open = false;
                 play.scroll_accum = 0.0;
                 play.last_tick = Some(Instant::now());
@@ -851,6 +1052,7 @@ impl App {
         };
         // Never drop Ctrl/skip release behind a modal overlay.
         if matches!(action, Action::SkipHeld(false)) {
+            play.skip_held = false;
             play.pending.push(InputEvent::SkipHeld(false));
             return;
         }
@@ -952,10 +1154,21 @@ impl App {
                 play.notify(lang, UiMessage::AutoToggled);
             }
             Action::SkipHeld(held) => {
+                play.skip_held = held;
                 if held {
+                    play.skip_speed = 0;
                     play.auto_save_dirty = true;
                 }
                 play.pending.push(InputEvent::SkipHeld(held));
+            }
+            Action::AdjustSkipSpeed(delta) => {
+                if play.skip_held {
+                    let next = (play.skip_speed as isize + delta).clamp(0, 4) as u8;
+                    if next != play.skip_speed {
+                        play.skip_speed = next;
+                        play.pending.push(InputEvent::SetSkipSpeed(next));
+                    }
+                }
             }
             Action::ToggleFullscreen => {
                 let fs = !self.config.fullscreen;
@@ -965,34 +1178,16 @@ impl App {
             Action::ToggleHideUi => {
                 if play.out.status != RunStatus::PlayingMovie {
                     play.hide_ui = true;
+                    play.skip_held = false;
                     play.pending.push(InputEvent::SkipHeld(false));
                 }
             }
-            Action::ToggleBacklog => {
-                if play.out.status != RunStatus::PlayingMovie {
-                    play.backlog_open = true;
-                    play.scroll_accum = 0.0;
-                    play.pending.push(InputEvent::SkipHeld(false));
-                    let len = play.backlog.len();
-                    if let Some(gui) = &mut self.gui {
-                        gui.open_backlog(len);
-                    }
-                }
-            }
-            Action::ScrollBacklog(delta) if delta > 0 => {
-                if play.out.status != RunStatus::PlayingMovie {
-                    play.backlog_open = true;
-                    play.scroll_accum = 0.0;
-                    play.pending.push(InputEvent::SkipHeld(false));
-                    let len = play.backlog.len();
-                    if let Some(gui) = &mut self.gui {
-                        gui.open_backlog(len);
-                    }
-                }
-            }
+            Action::ToggleBacklog => self.open_backlog_view(),
+            Action::ScrollBacklog(delta) if delta > 0 => self.open_backlog_view(),
             Action::ScrollBacklog(_) => {}
             Action::TogglePause => {
                 play.pause_open = true;
+                play.skip_held = false;
                 play.pending.push(InputEvent::SkipHeld(false));
                 if let Some(gui) = &mut self.gui {
                     gui.reset_pause_tab();
@@ -1016,9 +1211,12 @@ impl App {
             .and_then(|bytes| storage::write_file_atomic(path, &bytes));
         match result {
             Ok(()) => {
-                let _ = storage::write_backlog(path, &play.backlog);
+                if let Err(err) = storage::write_backlog(path, &play.backlog) {
+                    warn!(%err, path = %path.display(), "failed to write quick-save backlog");
+                }
                 info!(path = %path.display(), "quick saved");
                 play.notify(lang, UiMessage::QuickSaved);
+                self.flush_progress_if_dirty();
             }
             Err(err) => {
                 error!(%err, "quick save failed");
@@ -1062,14 +1260,16 @@ impl App {
                 }
                 let lang = self.config.language;
                 let restored = storage::load_backlog(&path);
-                play.last_logged_key = restored.last().map(|e| (e.script_name.clone(), e.pc));
-                play.backlog = restored;
                 play.out.scene = play.engine.current_snapshot();
+                play.last_logged_key = dialogue_pos_from(&play.out.scene, &restored);
+                play.backlog = restored;
                 play.last_unlocked_script = play.out.scene.script_name.clone();
-                storage::unlock_chapter_for_script(
-                    &mut self.unlocked_chapters,
-                    &play.out.scene.script_name,
-                );
+                storage::unlock_chapter_for_script(&mut self.progress, &play.out.scene.script_name);
+                if let Some((script, pc)) = play.last_logged_key.as_ref()
+                    && storage::record_chapter_progress(&mut self.progress, script, *pc)
+                {
+                    self.progress_dirty = true;
+                }
                 play.pending.push(InputEvent::SetSecondaryLanguage(
                     self.config.secondary_language,
                 ));
@@ -1119,7 +1319,7 @@ impl App {
             auto_save_hint: self.auto_save_hint.as_ref(),
             slots: &self.slots,
             chapters: &self.chapters,
-            unlocked_chapters: &self.unlocked_chapters,
+            unlocked_chapters: &self.progress.unlocked,
             status_message: self.status_message.as_deref(),
         };
         let (output, actions) = gui.run_launcher(&window, &model);
@@ -1210,15 +1410,25 @@ impl App {
                 if steps == MAX_STEPS_PER_FRAME {
                     play.accumulator = Duration::ZERO;
                 }
-                if !play.is_demo
-                    && !play.out.scene.script_name.is_empty()
-                    && play.out.scene.script_name != play.last_unlocked_script
-                {
-                    play.last_unlocked_script = play.out.scene.script_name.clone();
-                    storage::unlock_chapter_for_script(
-                        &mut self.unlocked_chapters,
-                        &play.out.scene.script_name,
-                    );
+                if !play.is_demo {
+                    if let Some((script, pc)) = play.last_logged_key.as_ref()
+                        && storage::record_chapter_progress(&mut self.progress, script, *pc)
+                    {
+                        self.progress_dirty = true;
+                    }
+                    if !play.out.scene.script_name.is_empty()
+                        && play.out.scene.script_name != play.last_unlocked_script
+                    {
+                        play.last_unlocked_script = play.out.scene.script_name.clone();
+                        let newly_unlocked = storage::unlock_chapter_for_script(
+                            &mut self.progress,
+                            &play.out.scene.script_name,
+                        );
+                        if !newly_unlocked && self.progress_dirty {
+                            let _ = storage::save_progress_state(&self.progress);
+                        }
+                        self.progress_dirty = false;
+                    }
                 }
             }
             if play.toast.as_ref().is_some_and(|(_, until)| now >= *until) {
@@ -1263,7 +1473,10 @@ impl App {
             };
             let model = BacklogModel {
                 config: &self.config,
-                entries: &play.backlog,
+                entries: &play.backlog_view_entries,
+                chapters: &self.chapters,
+                unlocked_chapters: &self.progress.unlocked,
+                selected_chapter: play.backlog_view_chapter.as_deref(),
             };
             Some(gui.run_backlog(&window, &model))
         } else {
@@ -1291,6 +1504,8 @@ impl App {
             playing_movie,
             hide_ui: play.hide_ui,
             backlog: None,
+            skip_speed: (play.skip_held && !play.pause_open && !play.backlog_open)
+                .then_some(play.skip_speed),
         };
 
         let Some(renderer) = self.renderer.as_mut() else {
@@ -1393,6 +1608,10 @@ impl PlaySession {
             .map(sanitize_hunex_text)
             .filter(|t| !t.trim().is_empty());
         let key = (scene.script_name.clone(), scene.pc);
+        // Only capture an inline jump snapshot at a stable `WaitingForInput` boundary; during
+        // `MAX` skip (`delay_ms == 0`), the VM immediately sets `Wait::Ready` (`RunStatus::Running`),
+        // and restoring a `Wait::Ready` snapshot would advance past the selected line.
+        let stable_snapshot = self.out.status == RunStatus::WaitingForInput;
         if self.last_logged_key.as_ref() == Some(&key) {
             if let Some(last) = self.backlog.last_mut() {
                 last.chapter_label = storage::chapter_label_for_script(&scene.script_name, ui_lang);
@@ -1404,14 +1623,24 @@ impl PlaySession {
                 if last.voice_id.is_none() {
                     last.voice_id = d.voice_id.as_ref().map(|v| v.as_str().to_owned());
                 }
+                if last.snapshot.is_none() && stable_snapshot {
+                    last.snapshot = self
+                        .engine
+                        .save_state()
+                        .ok()
+                        .and_then(|b| String::from_utf8(b).ok());
+                }
             }
             return;
         }
-        let snapshot = self
-            .engine
-            .save_state()
-            .ok()
-            .and_then(|b| String::from_utf8(b).ok());
+        let snapshot = if stable_snapshot {
+            self.engine
+                .save_state()
+                .ok()
+                .and_then(|b| String::from_utf8(b).ok())
+        } else {
+            None
+        };
         let entry = BacklogRecord {
             script_name: scene.script_name.clone(),
             chapter_label: storage::chapter_label_for_script(&scene.script_name, ui_lang),
@@ -1551,6 +1780,7 @@ impl ApplicationHandler for App {
         if matches!(event, WindowEvent::Focused(false))
             && let Some(play) = self.play.as_mut()
         {
+            play.skip_held = false;
             play.pending.push(InputEvent::SkipHeld(false));
         }
 
@@ -1741,6 +1971,18 @@ fn scene_for_bg(texture: AssetId) -> SceneSnapshot {
         choices: Vec::new(),
         fade_overlay: ColorRgba::TRANSPARENT,
         active_movie: None,
+    }
+}
+
+fn dialogue_pos_from(scene: &SceneSnapshot, backlog: &[BacklogRecord]) -> Option<(String, usize)> {
+    if scene
+        .dialogue
+        .as_ref()
+        .is_some_and(|d| !sanitize_hunex_text(&d.text).trim().is_empty())
+    {
+        Some((scene.script_name.clone(), scene.pc))
+    } else {
+        backlog.last().map(|e| (e.script_name.clone(), e.pc))
     }
 }
 

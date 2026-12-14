@@ -2,7 +2,7 @@
 
 use mahoyo_core::Language;
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
 
 /// Number of manual player save slots exposed in the GUI.
@@ -188,6 +188,8 @@ pub struct BacklogRecord {
 #[serde(default)]
 pub struct ProgressData {
     pub unlocked_chapters: Vec<String>,
+    /// Furthest dialogue `(script_name, pc)` reached per canonical chapter script.
+    pub chapter_progress: BTreeMap<String, (String, usize)>,
 }
 
 /// Validation result for the currently configured Steam 1.1 game directory.
@@ -271,6 +273,9 @@ pub struct LauncherModel<'a> {
 pub struct BacklogModel<'a> {
     pub config: &'a AppConfig,
     pub entries: &'a [BacklogRecord],
+    pub chapters: &'a [ChapterEntry],
+    pub unlocked_chapters: &'a HashSet<String>,
+    pub selected_chapter: Option<&'a str>,
 }
 
 /// Read-only view passed from `app.rs` into `gui.rs` when rendering the in-game `Esc` overlay.
@@ -300,6 +305,7 @@ pub enum GuiAction {
     SetSteamPlaytime(bool),
     ResetKeyBindings,
     CloseBacklog,
+    SelectBacklogChapter(String),
     ReplayBacklogVoice(usize),
     JumpToBacklog(usize),
     ResumeGame,

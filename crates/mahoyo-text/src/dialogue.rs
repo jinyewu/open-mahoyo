@@ -111,6 +111,8 @@ pub struct UiFrame<'a> {
     pub playing_movie: bool,
     pub hide_ui: bool,
     pub backlog: Option<BacklogView<'a>>,
+    /// Active hold-to-skip speed tier (`0` = 1x .. `4` = MAX), drawn as a subtle top-center bar.
+    pub skip_speed: Option<u8>,
 }
 
 /// Number of characters revealed for a `reveal_progress` in `[0, 1]`.
@@ -254,6 +256,7 @@ impl DialogueRenderer {
                 ui.playing_movie,
                 ui.hide_ui,
                 ui.backlog.is_some(),
+                ui.skip_speed,
                 full_choice_screen,
             )
                 .hash(h);
@@ -523,6 +526,9 @@ fn draw_chrome(fonts: &mut FontStack, canvas: &mut Canvas, ui: &UiFrame) {
     if full_choice_screen {
         return;
     }
+    if let Some(speed) = ui.skip_speed {
+        draw_skip_speed_hud(fonts, canvas, ui.ui_language, speed);
+    }
     let mut y = 24.0;
     if ui.show_hint {
         let text = format!(
@@ -558,6 +564,57 @@ fn draw_box(canvas: &mut Canvas) {
     let b = DIALOGUE_BOX;
     canvas.fill_rounded_rect(b, 14.0, NAVY_TOP, NAVY_BOTTOM);
     canvas.stroke_rounded_rect(b, 14.0, 1.0, Rgba8::new(255, 255, 255, 30));
+}
+
+fn draw_skip_speed_hud(fonts: &mut FontStack, canvas: &mut Canvas, lang: Language, speed: u8) {
+    const LABELS: [&str; 5] = ["1x", "2x", "4x", "8x", "MAX"];
+    let active = (speed as usize).min(LABELS.len() - 1);
+    let slot_w = 76.0;
+    let pad_x = 10.0;
+    let h = 44.0;
+    let w = LABELS.len() as f32 * slot_w + pad_x * 2.0;
+    let rect = Rect::new(960.0 - w * 0.5, 24.0, w, h);
+    canvas.fill_rounded_rect(
+        rect,
+        22.0,
+        Rgba8::new(12, 14, 20, 198),
+        Rgba8::new(10, 12, 18, 212),
+    );
+    canvas.stroke_rounded_rect(rect, 22.0, 1.0, Rgba8::new(255, 255, 255, 36));
+
+    let px = 22.0;
+    let lm = fonts.line_metrics(lang, px);
+    let baseline = rect.y + rect.h * 0.5 + (lm.ascent + lm.descent) * 0.5;
+    for (i, label) in LABELS.iter().enumerate() {
+        let sx = rect.x + pad_x + i as f32 * slot_w;
+        if i == active {
+            let pill = Rect::new(sx + 3.0, rect.y + 5.0, slot_w - 6.0, h - 10.0);
+            canvas.fill_rounded_rect(
+                pill,
+                17.0,
+                Rgba8::new(236, 238, 242, 230),
+                Rgba8::new(224, 228, 236, 230),
+            );
+        }
+        let tw = fonts.measure(lang, label, px);
+        let tx = sx + (slot_w - tw) * 0.5;
+        let color = if i == active {
+            Rgba8::new(16, 18, 24, 255)
+        } else {
+            Rgba8::new(164, 170, 184, 215)
+        };
+        draw_text(
+            fonts,
+            canvas,
+            lang,
+            label.chars(),
+            tx,
+            baseline,
+            px,
+            color,
+            false,
+        );
+    }
 }
 
 fn draw_nameplate(fonts: &mut FontStack, canvas: &mut Canvas, lang: Language, name: &str) {
@@ -963,6 +1020,7 @@ mod tests {
             playing_movie: true,
             hide_ui: false,
             backlog: None,
+            skip_speed: None,
         });
         let c = ui_r.canvas();
         let (bx, by) = DIALOGUE_BOX.center();
@@ -991,6 +1049,7 @@ mod tests {
             playing_movie: false,
             hide_ui: true,
             backlog: None,
+            skip_speed: None,
         });
         let (bx, by) = DIALOGUE_BOX.center();
         assert_eq!(ui_r.canvas().pixel(bx as u32, by as u32)[3], 0);
@@ -1012,6 +1071,7 @@ mod tests {
                 entries: &entries,
                 scroll: 0,
             }),
+            skip_speed: None,
         });
         assert!(
             ui_r.canvas().pixel(960, 540)[3] > 200,
@@ -1066,6 +1126,7 @@ mod tests {
             playing_movie: false,
             hide_ui: false,
             backlog: None,
+            skip_speed: None,
         };
         assert!(ui_r.render(&frame));
         let c = ui_r.canvas();
@@ -1111,6 +1172,7 @@ mod tests {
             playing_movie: false,
             hide_ui: false,
             backlog: None,
+            skip_speed: None,
         };
         ui_r.render(&base);
         let rects = choice_rects(2);
@@ -1225,6 +1287,7 @@ mod tests {
             playing_movie: false,
             hide_ui: false,
             backlog: None,
+            skip_speed: None,
         });
         // Composite over a night-sky gradient stand-in for the scene.
         let mut bg = Canvas::new(LOGICAL_WIDTH, LOGICAL_HEIGHT);
@@ -1269,6 +1332,7 @@ mod tests {
             playing_movie: false,
             hide_ui: false,
             backlog: None,
+            skip_speed: None,
         };
         ui_r.render(&frame);
         let c = ui_r.canvas();

@@ -18,6 +18,7 @@ pub enum Action {
     QuickLoad,
     ToggleAuto,
     SkipHeld(bool),
+    AdjustSkipSpeed(isize),
     ToggleFullscreen,
     ToggleHint,
     ToggleHideUi,
@@ -149,6 +150,8 @@ pub fn key_action(
                 Action::ScrollBacklog(-1)
             });
         }
+        Key::Named(NamedKey::ArrowLeft) => return Some(Action::AdjustSkipSpeed(-1)),
+        Key::Named(NamedKey::ArrowRight) => return Some(Action::AdjustSkipSpeed(1)),
         Key::Named(NamedKey::PageUp) => return Some(Action::ScrollBacklog(4)),
         Key::Named(NamedKey::PageDown) => return Some(Action::ScrollBacklog(-4)),
         _ => {}

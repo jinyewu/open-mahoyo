@@ -7,7 +7,7 @@ use crate::state::{
 use mahoyo_assets::SteamAssetSource;
 use mahoyo_core::{Language, SceneSnapshot};
 use serde::{Serialize, de::DeserializeOwned};
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, File};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -60,7 +60,15 @@ pub fn load_backlog(save_file: &Path) -> Vec<BacklogRecord> {
 }
 
 pub fn write_backlog(save_file: &Path, entries: &[BacklogRecord]) -> Result<(), String> {
-    write_json(&backlog_path_for(save_file), &entries)
+    let path = backlog_path_for(save_file);
+    match write_json(&path, &entries) {
+        Ok(()) => Ok(()),
+        Err(err) => {
+            // Never leave a stale backlog sidecar paired with a newly overwritten save file.
+            let _ = fs::remove_file(&path);
+            Err(err)
+        }
+    }
 }
 
 pub fn write_file_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
@@ -257,6 +265,16 @@ pub fn chapter_entry_for_script(script: &str) -> Option<ChapterEntry> {
             if !scene.starts_with(|c: char| c.is_ascii_digit()) {
                 return None;
             }
+            if chapter == "1" {
+                let scene_num: u32 = scene
+                    .chars()
+                    .take_while(|c| c.is_ascii_digit())
+                    .collect::<String>()
+                    .parse()
+                    .unwrap_or(0);
+                let target = if scene_num >= 2 { "1_2.chs" } else { "1_0.chs" };
+                return CHAPTERS.iter().find(|entry| entry.script == target);
+            }
             let chapter = if chapter == "5b" { "5a" } else { chapter };
             CHAPTERS.iter().find(|entry| {
                 entry
@@ -268,34 +286,50 @@ pub fn chapter_entry_for_script(script: &str) -> Option<ChapterEntry> {
         .copied()
 }
 
+pub fn script_belongs_to_chapter(script: &str, chapter_script: &str) -> bool {
+    chapter_entry_for_script(script)
+        .is_some_and(|entry| entry.script.eq_ignore_ascii_case(chapter_script))
+}
+
 pub fn chapter_label_for_script(script: &str, lang: Language) -> String {
     chapter_entry_for_script(script)
         .map_or(script, |entry| entry.label(lang))
         .to_owned()
 }
 
-fn save_progress_set(unlocked: &HashSet<String>) -> Result<(), String> {
-    let mut list: Vec<String> = unlocked.iter().cloned().collect();
+/// In-memory view of `progress.json` (unlocked chapters + furthest reached dialogue per chapter).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ProgressState {
+    pub unlocked: HashSet<String>,
+    pub chapter_progress: BTreeMap<String, (String, usize)>,
+}
+
+pub fn save_progress_state(progress: &ProgressState) -> Result<(), String> {
+    let mut list: Vec<String> = progress.unlocked.iter().cloned().collect();
     list.sort();
     write_json(
         &progress_path(),
         &ProgressData {
             unlocked_chapters: list,
+            chapter_progress: progress.chapter_progress.clone(),
         },
     )
 }
 
-/// Loads unlocked chapters from `progress.json`. On first migration (when `progress.json`
-/// does not exist yet), seeds chapters up to the furthest existing save slot / auto-save.
-pub fn load_progress() -> HashSet<String> {
+/// Loads unlocked chapters and per-chapter progress from `progress.json`. On first migration
+/// (when `progress.json` does not exist yet), seeds chapters up to the furthest existing save.
+pub fn load_progress_state() -> ProgressState {
     if let Some(data) = read_json::<ProgressData>(&progress_path()) {
-        let mut set: HashSet<String> = data.unlocked_chapters.into_iter().collect();
-        if set.is_empty()
+        let mut unlocked: HashSet<String> = data.unlocked_chapters.into_iter().collect();
+        if unlocked.is_empty()
             && let Some(first) = CHAPTERS.first()
         {
-            set.insert(first.script.to_owned());
+            unlocked.insert(first.script.to_owned());
         }
-        return set;
+        return ProgressState {
+            unlocked,
+            chapter_progress: data.chapter_progress,
+        };
     }
 
     let mut highest_idx = 0usize;
@@ -312,25 +346,87 @@ pub fn load_progress() -> HashSet<String> {
     for info in list_save_slots().into_iter().flatten() {
         check_info(&info);
     }
-    let set: HashSet<String> = CHAPTERS
+    let unlocked: HashSet<String> = CHAPTERS
         .iter()
         .take(highest_idx + 1)
         .map(|c| c.script.to_owned())
         .collect();
-    let _ = save_progress_set(&set);
-    set
+    let state = ProgressState {
+        unlocked,
+        chapter_progress: BTreeMap::new(),
+    };
+    let _ = save_progress_state(&state);
+    state
 }
 
 /// Marks the chapter owning `script` as unlocked and persists `progress.json` if newly added.
-pub fn unlock_chapter_for_script(unlocked: &mut HashSet<String>, script: &str) -> bool {
+pub fn unlock_chapter_for_script(progress: &mut ProgressState, script: &str) -> bool {
     let Some(entry) = chapter_entry_for_script(script) else {
         return false;
     };
-    if unlocked.insert(entry.script.to_owned()) {
-        let _ = save_progress_set(unlocked);
+    if progress.unlocked.insert(entry.script.to_owned()) {
+        let _ = save_progress_state(progress);
         return true;
     }
     false
+}
+
+/// Returns `true` if any chapter strictly after `chapter_script` in [`CHAPTERS`] is unlocked.
+pub fn has_later_unlocked_chapter(unlocked: &HashSet<String>, chapter_script: &str) -> bool {
+    let Some(idx) = CHAPTERS
+        .iter()
+        .position(|c| c.script.eq_ignore_ascii_case(chapter_script))
+    else {
+        return false;
+    };
+    CHAPTERS
+        .iter()
+        .skip(idx + 1)
+        .any(|c| unlocked.contains(c.script))
+}
+
+fn script_scene_order(script: &str) -> Option<(u8, u32)> {
+    let lower = script.to_ascii_lowercase();
+    let stem = lower.strip_suffix(".chs").unwrap_or(&lower);
+    let (prefix, scene) = stem.split_once('_')?;
+    let sub_rank = if prefix.ends_with('b') { 1 } else { 0 };
+    let digits: String = scene.chars().take_while(|c| c.is_ascii_digit()).collect();
+    let num: u32 = digits.parse().ok()?;
+    Some((sub_rank, num))
+}
+
+fn is_progress_ahead(existing: &(String, usize), candidate: &(String, usize)) -> bool {
+    if existing.0.eq_ignore_ascii_case(&candidate.0) {
+        return candidate.1 > existing.1;
+    }
+    match (
+        script_scene_order(&existing.0),
+        script_scene_order(&candidate.0),
+    ) {
+        (Some(a), Some(b)) => b > a,
+        _ => true,
+    }
+}
+
+/// Updates the in-memory furthest dialogue `(script, pc)` reached for the chapter owning `script`.
+/// Returns `true` if the recorded progress advanced.
+pub fn record_chapter_progress(progress: &mut ProgressState, script: &str, pc: usize) -> bool {
+    let Some(entry) = chapter_entry_for_script(script) else {
+        return false;
+    };
+    let candidate = (script.to_owned(), pc);
+    let should_update = progress
+        .chapter_progress
+        .get(entry.script)
+        .is_none_or(|existing| is_progress_ahead(existing, &candidate));
+    if should_update {
+        progress
+            .chapter_progress
+            .insert(entry.script.to_owned(), candidate);
+        true
+    } else {
+        false
+    }
 }
 
 pub fn slot_save_path(slot: usize) -> PathBuf {
@@ -634,17 +730,34 @@ mod tests {
         let info = build_slot_info(0, &scene, Language::ZhHans);
         write_auto_save_meta(&info).unwrap();
 
-        let mut unlocked = load_progress();
-        assert!(unlocked.contains("start_script.chs"));
-        assert!(unlocked.contains("1_0.chs"));
-        assert!(unlocked.contains("3_1.chs"));
-        assert!(!unlocked.contains("4_1.chs"));
-        assert!(!unlocked.contains("d_1.chs"));
+        let mut progress = load_progress_state();
+        assert!(progress.unlocked.contains("start_script.chs"));
+        assert!(progress.unlocked.contains("1_0.chs"));
+        assert!(progress.unlocked.contains("3_1.chs"));
+        assert!(!progress.unlocked.contains("4_1.chs"));
+        assert!(!progress.unlocked.contains("d_1.chs"));
+        assert!(has_later_unlocked_chapter(&progress.unlocked, "1_0.chs"));
+        assert!(!has_later_unlocked_chapter(&progress.unlocked, "3_1.chs"));
 
-        assert!(unlock_chapter_for_script(&mut unlocked, "4_2.chs"));
-        assert!(!unlock_chapter_for_script(&mut unlocked, "4_5.chs"));
-        assert!(load_progress().contains("4_1.chs"));
-        assert!(!load_progress().contains("5a_1.chs"));
+        assert!(unlock_chapter_for_script(&mut progress, "4_2.chs"));
+        assert!(!unlock_chapter_for_script(&mut progress, "4_5.chs"));
+        assert!(load_progress_state().unlocked.contains("4_1.chs"));
+        assert!(!load_progress_state().unlocked.contains("5a_1.chs"));
+
+        // Chapter progress advances monotonically (including 5a -> 5b and 1_2 -> 1_10) and never regresses.
+        assert!(record_chapter_progress(&mut progress, "1_2.chs", 50));
+        assert!(!record_chapter_progress(&mut progress, "1_2.chs", 20));
+        assert!(record_chapter_progress(&mut progress, "1_10.chs", 5));
+        assert!(!record_chapter_progress(&mut progress, "1_2.chs", 999));
+        assert_eq!(
+            progress.chapter_progress.get("1_2.chs"),
+            Some(&("1_10.chs".to_owned(), 5))
+        );
+        save_progress_state(&progress).unwrap();
+        assert_eq!(
+            load_progress_state().chapter_progress.get("1_2.chs"),
+            Some(&("1_10.chs".to_owned(), 5))
+        );
     }
 
     #[test]

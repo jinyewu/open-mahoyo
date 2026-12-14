@@ -8,6 +8,21 @@ use std::sync::Arc;
 use std::time::Duration;
 
 const HEADER: &[u8] = b"OPEN_MAHOYO_SAV_V1\n";
+/// Hold-to-skip interval per dialogue line (`1x`, `2x`, `4x`, `8x`, `MAX`).
+const SKIP_DELAYS_MS: [u64; 5] = [330, 165, 80, 38, 0];
+
+/// A dialogue line extracted directly from a `.chs` chapter script.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScriptDialogueLine {
+    pub script_name: String,
+    pub pc: usize,
+    pub speaker: Option<String>,
+    pub text: String,
+    pub language: Language,
+    pub secondary_text: Option<String>,
+    pub secondary_language: Option<Language>,
+    pub voice_id: Option<AssetId>,
+}
 
 #[derive(Debug, Serialize, Deserialize)]
 pub(super) enum Value {
@@ -204,6 +219,8 @@ pub struct MahoyoRuntime {
     slots: BTreeMap<u32, Vec<u8>>,
     pub(super) strict: bool,
     pub(super) skip: bool,
+    skip_speed: u8,
+    skip_elapsed: Duration,
     sync_movie: bool,
     sync_bgm: bool,
     #[cfg(test)]
@@ -302,6 +319,141 @@ impl MahoyoRuntime {
         Ok(vm)
     }
 
+    /// Headlessly walks a chapter starting at `start_script` and extracts every dialogue line
+    /// while `in_chapter(&script_name)` remains true, stopping after `stop_at` if given.
+    ///
+    /// Returns `(lines, reached_stop)`. When `stop_at` is `Some(...)` and the cutoff was never
+    /// reached (e.g., an unrecognized PC), `reached_stop` is `false` so callers can avoid exposing
+    /// unread lines.
+    pub fn collect_chapter_dialogue<F>(
+        source: Arc<SteamAssetSource>,
+        start_script: &str,
+        language: Language,
+        secondary_language: Option<Language>,
+        in_chapter: F,
+        stop_at: Option<(&str, usize)>,
+    ) -> Result<(Vec<ScriptDialogueLine>, bool), EngineError>
+    where
+        F: Fn(&str) -> bool,
+    {
+        let mut vm = Self::from_steam_script(source, language, Some(start_script))?;
+        vm.state.secondary_language = secondary_language;
+        vm.skip_speed = (SKIP_DELAYS_MS.len() - 1) as u8;
+        let mut lines = Vec::new();
+        let mut last_key: Option<(String, usize)> = None;
+        let mut events: Vec<InputEvent> = Vec::new();
+        let mut reached_stop = stop_at.is_none();
+
+        for _ in 0..40_000 {
+            let out = vm.step(Duration::from_secs(1), &events)?;
+            events.clear();
+            if !in_chapter(&out.scene.script_name) {
+                break;
+            }
+            match out.status {
+                RunStatus::WaitingForInput => {
+                    if let Some(d) = &out.scene.dialogue {
+                        let key = (out.scene.script_name.clone(), out.scene.pc);
+                        if last_key.as_ref() != Some(&key) {
+                            last_key = Some(key);
+                            if !d.text.trim().is_empty() {
+                                lines.push(ScriptDialogueLine {
+                                    script_name: out.scene.script_name.clone(),
+                                    pc: out.scene.pc,
+                                    speaker: d.speaker.clone(),
+                                    text: d.text.clone(),
+                                    language: d.language,
+                                    secondary_text: d.secondary_text.clone(),
+                                    secondary_language: d.secondary_language,
+                                    voice_id: d.voice_id.clone(),
+                                });
+                            }
+                        }
+                    }
+                    if stop_at.is_some_and(|(s, p)| {
+                        s.eq_ignore_ascii_case(&out.scene.script_name) && p == out.scene.pc
+                    }) {
+                        reached_stop = true;
+                        break;
+                    }
+                    events.push(InputEvent::Advance);
+                    events.push(InputEvent::Advance);
+                }
+                RunStatus::PlayingMovie => {
+                    if let Some(movie) = out.scene.active_movie {
+                        events.push(InputEvent::MovieFinished(movie));
+                    } else {
+                        break;
+                    }
+                }
+                RunStatus::WaitingForChoice => {
+                    if let Some(choice) = out.scene.choices.iter().find(|c| c.enabled) {
+                        events.push(InputEvent::SelectChoice(choice.index));
+                    } else {
+                        break;
+                    }
+                }
+                RunStatus::Finished => break,
+                RunStatus::Running => {}
+            }
+        }
+        Ok((lines, reached_stop))
+    }
+
+    /// Headlessly fast-forwards from `start_script` to `(target_script, target_pc)` and returns
+    /// a `save_state()` snapshot with full background, sprites, BGM, and dialogue restored.
+    pub fn fast_forward_to(
+        source: Arc<SteamAssetSource>,
+        start_script: &str,
+        target_script: &str,
+        target_pc: usize,
+        language: Language,
+        secondary_language: Option<Language>,
+    ) -> Result<Vec<u8>, EngineError> {
+        let mut vm = Self::from_steam_script(source, language, Some(start_script))?;
+        vm.state.secondary_language = secondary_language;
+        vm.skip_speed = (SKIP_DELAYS_MS.len() - 1) as u8;
+        let mut events: Vec<InputEvent> = Vec::new();
+
+        for _ in 0..40_000 {
+            let out = vm.step(Duration::from_secs(1), &events)?;
+            events.clear();
+            match out.status {
+                RunStatus::WaitingForInput => {
+                    if out.scene.script_name.eq_ignore_ascii_case(target_script)
+                        && out.scene.pc == target_pc
+                    {
+                        if let Some(d) = &mut vm.state.scene.dialogue {
+                            d.reveal_progress = 1.0;
+                        }
+                        return vm.save_state();
+                    }
+                    events.push(InputEvent::Advance);
+                    events.push(InputEvent::Advance);
+                }
+                RunStatus::PlayingMovie => {
+                    if let Some(movie) = out.scene.active_movie {
+                        events.push(InputEvent::MovieFinished(movie));
+                    } else {
+                        break;
+                    }
+                }
+                RunStatus::WaitingForChoice => {
+                    if let Some(choice) = out.scene.choices.iter().find(|c| c.enabled) {
+                        events.push(InputEvent::SelectChoice(choice.index));
+                    } else {
+                        break;
+                    }
+                }
+                RunStatus::Finished => break,
+                RunStatus::Running => {}
+            }
+        }
+        Err(EngineError::Save(format!(
+            "target {target_script}@{target_pc} not reached from {start_script}"
+        )))
+    }
+
     /// Use strict errors for debugging. The Steam UI defaults to a diagnostic dialogue.
     pub fn set_strict_opcodes(&mut self, strict: bool) {
         self.strict = strict;
@@ -350,6 +502,8 @@ impl MahoyoRuntime {
             slots: BTreeMap::new(),
             strict: true,
             skip: false,
+            skip_speed: 0,
+            skip_elapsed: Duration::ZERO,
             sync_movie: false,
             sync_bgm: false,
             #[cfg(test)]
@@ -501,10 +655,17 @@ impl MahoyoRuntime {
                     }
                 }
                 Wait::Timer { .. } => {
-                    let skip = self.skip
+                    let skip_active = self.skip
                         && self.state.scene.active_movie.is_none()
                         && !self.state.restricted;
-                    self.state.tick_timer(&mut dt, skip);
+                    if skip_active && self.skip_speed < 2 {
+                        let mult = if self.skip_speed == 0 { 4 } else { 8 };
+                        let mut boosted = dt.saturating_mul(mult);
+                        self.state.tick_timer(&mut boosted, false);
+                        dt = Duration::ZERO;
+                    } else {
+                        self.state.tick_timer(&mut dt, skip_active);
+                    }
                     if !matches!(self.state.wait, Wait::Ready) {
                         return Ok(());
                     }
@@ -516,7 +677,13 @@ impl MahoyoRuntime {
                     };
                     if self.skip && !self.state.restricted {
                         line.reveal_progress = 1.;
-                        self.state.wait = Wait::Ready;
+                        let delay_ms = SKIP_DELAYS_MS
+                            [(self.skip_speed as usize).min(SKIP_DELAYS_MS.len() - 1)];
+                        self.skip_elapsed = self.skip_elapsed.saturating_add(dt);
+                        if delay_ms == 0 || self.skip_elapsed >= Duration::from_millis(delay_ms) {
+                            self.skip_elapsed = Duration::ZERO;
+                            self.state.wait = Wait::Ready;
+                        }
                     } else if line.reveal_progress < 1. {
                         let count = line.text.chars().count().max(1) as f32;
                         line.reveal_progress =
@@ -584,7 +751,14 @@ impl Engine for MahoyoRuntime {
                     }
                 }
                 InputEvent::SkipHeld(value) => {
+                    let was = self.skip;
                     self.skip = value;
+                    if value && !was {
+                        self.skip_speed = 0;
+                        self.skip_elapsed = Duration::from_millis(SKIP_DELAYS_MS[0]);
+                    } else if !value {
+                        self.skip_elapsed = Duration::ZERO;
+                    }
                     if value && let Some(target) = self.state.skip_target.take() {
                         if self.state.scene.active_movie.take().is_some() {
                             media.push(MediaCommand::StopMovie);
@@ -600,6 +774,9 @@ impl Engine for MahoyoRuntime {
                         self.state.stack.clear();
                         self.state.wait = Wait::Ready;
                     }
+                }
+                InputEvent::SetSkipSpeed(speed) => {
+                    self.skip_speed = speed.min((SKIP_DELAYS_MS.len() - 1) as u8);
                 }
                 InputEvent::ToggleAuto => self.state.auto = !self.state.auto,
                 InputEvent::MovieFinished(ref id)

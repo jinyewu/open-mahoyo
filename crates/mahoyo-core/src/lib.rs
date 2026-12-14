@@ -337,6 +337,8 @@ pub enum InputEvent {
     SetLanguage(Language),
     SetSecondaryLanguage(Option<Language>),
     SkipHeld(bool),
+    /// Adjusts hold-to-skip speed tier (`0` = 1x .. `4` = MAX).
+    SetSkipSpeed(u8),
     ToggleAuto,
     QuickSave(u32),
     QuickLoad(u32),

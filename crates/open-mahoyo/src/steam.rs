@@ -22,6 +22,16 @@ const LIB_NAME: &str = "steam_api64.dll";
 type InitFn = unsafe extern "C" fn() -> bool;
 type VoidFn = unsafe extern "C" fn();
 
+/// Sets `SteamAppId` / `SteamGameId` once at process startup (before worker threads exist) so
+/// any later `dlopen` + `SteamAPI_InitSafe` handshake targets *WITCH ON THE HOLY NIGHT* safely.
+pub fn prepare_env() {
+    // SAFETY: Called once at the very start of `main()` before any worker threads are spawned.
+    unsafe {
+        std::env::set_var("SteamAppId", MAHOYO_APP_ID);
+        std::env::set_var("SteamGameId", MAHOYO_APP_ID);
+    }
+}
+
 /// Active Steamworks IPC session; shuts down cleanly on [`Drop`].
 pub struct SteamPresence {
     lib: DynLib,
@@ -43,12 +53,6 @@ impl SteamPresence {
                 "no local Steamworks runtime found; skipping Steam playtime tracking"
             );
             return None;
-        }
-
-        // SAFETY: Called on the main UI thread before loading/initializing the Steam runtime.
-        unsafe {
-            std::env::set_var("SteamAppId", MAHOYO_APP_ID);
-            std::env::set_var("SteamGameId", MAHOYO_APP_ID);
         }
 
         for path in candidates {
@@ -191,7 +195,11 @@ mod sys {
     use std::path::Path;
 
     const RTLD_LAZY: c_int = 0x1;
+    // Darwin defines RTLD_LOCAL as 0x4; on Linux/glibc 0x4 is RTLD_NOLOAD and RTLD_LOCAL is 0x0.
+    #[cfg(target_os = "macos")]
     const RTLD_LOCAL: c_int = 0x4;
+    #[cfg(all(unix, not(target_os = "macos")))]
+    const RTLD_LOCAL: c_int = 0x0;
 
     unsafe extern "C" {
         fn dlopen(filename: *const c_char, flags: c_int) -> *mut c_void;
@@ -282,6 +290,7 @@ mod tests {
     #[test]
     #[ignore = "connects to local running macOS Steam client"]
     fn live_steam_presence_handshake() {
+        prepare_env();
         let presence = SteamPresence::connect(None, None).expect("SteamAPI_InitSafe failed");
         presence.run_callbacks();
         eprintln!(

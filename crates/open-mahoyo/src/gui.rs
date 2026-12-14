@@ -104,6 +104,7 @@ pub(crate) struct GuiNav {
     settings_cursor: usize,
     keybind_cursor: usize,
     backlog_cursor: usize,
+    backlog_focus_voice: bool,
     capturing: Option<BindableAction>,
     pending_keys: Vec<NavKey>,
     scroll_to_cursor: bool,
@@ -192,6 +193,7 @@ impl GuiLayer {
 
     pub fn open_backlog(&mut self, entry_count: usize) {
         self.nav.backlog_cursor = entry_count.saturating_sub(1);
+        self.nav.backlog_focus_voice = false;
         self.nav.scroll_to_cursor = true;
         self.nav.capturing = None;
         self.nav.pending_keys.clear();
@@ -629,6 +631,7 @@ fn draw_launcher_with_logo(
                 LauncherTab::Saves => match key {
                     NavKey::Up | NavKey::Down | NavKey::Left | NavKey::Right => {
                         move_slot_cursor(&mut nav.slot_cursor, key);
+                        nav.scroll_to_cursor = true;
                     }
                     NavKey::Confirm | NavKey::Space if valid => {
                         if model
@@ -929,6 +932,7 @@ fn draw_launcher_with_logo(
                             });
                     }
                     LauncherTab::Saves => {
+                        let scroll_target = std::mem::take(&mut nav.scroll_to_cursor);
                         egui::ScrollArea::vertical()
                             .id_salt("launcher_saves")
                             .min_scrolled_height(avail_h)
@@ -942,6 +946,7 @@ fn draw_launcher_with_logo(
                                     valid,
                                     &mut nav.slot_cursor,
                                     pointer_moved,
+                                    scroll_target,
                                     s,
                                     actions,
                                 );
@@ -1158,6 +1163,7 @@ pub(crate) fn draw_pause_ui(
                 NavKey::Back => *tab = PauseTab::Menu,
                 NavKey::Up | NavKey::Down | NavKey::Left | NavKey::Right => {
                     move_slot_cursor(&mut nav.slot_cursor, key);
+                    nav.scroll_to_cursor = true;
                 }
                 NavKey::Confirm | NavKey::Space => {
                     let slot = nav.slot_cursor + 1;
@@ -1322,6 +1328,7 @@ pub(crate) fn draw_pause_ui(
                         ui.label(RichText::new(msg).size(12.0).color(SUB));
                         ui.add_space(6.0);
                     }
+                    let scroll_target = std::mem::take(&mut nav.scroll_to_cursor);
                     let max_h = (screen.height() - 200.0).clamp(220.0, 440.0);
                     egui::ScrollArea::vertical()
                         .id_salt(("pause_slots", is_save))
@@ -1339,6 +1346,7 @@ pub(crate) fn draw_pause_ui(
                                 true,
                                 &mut nav.slot_cursor,
                                 pointer_moved,
+                                scroll_target,
                                 s,
                                 actions,
                             );
@@ -1365,6 +1373,17 @@ pub(crate) fn draw_backlog_ui(
     let count = model.entries.len();
     if count > 0 && nav.backlog_cursor >= count {
         nav.backlog_cursor = count - 1;
+        nav.backlog_focus_voice = false;
+    }
+    let has_voice_at = |idx: usize| {
+        model
+            .entries
+            .get(idx)
+            .and_then(|e| e.voice_id.as_ref())
+            .is_some()
+    };
+    if !has_voice_at(nav.backlog_cursor) {
+        nav.backlog_focus_voice = false;
     }
 
     let pending = std::mem::take(&mut nav.pending_keys);
@@ -1373,31 +1392,30 @@ pub(crate) fn draw_backlog_ui(
             NavKey::Back => nav_actions.push(GuiAction::CloseBacklog),
             NavKey::Up if count > 0 => {
                 nav.backlog_cursor = nav.backlog_cursor.saturating_sub(1);
+                nav.backlog_focus_voice = false;
                 nav.scroll_to_cursor = true;
             }
             NavKey::Down if count > 0 => {
                 nav.backlog_cursor = (nav.backlog_cursor + 1).min(count - 1);
+                nav.backlog_focus_voice = false;
                 nav.scroll_to_cursor = true;
             }
-            NavKey::Space
-                if count > 0
-                    && model
-                        .entries
-                        .get(nav.backlog_cursor)
-                        .and_then(|e| e.voice_id.as_ref())
-                        .is_some() =>
-            {
+            NavKey::Left | NavKey::Right if count > 0 => {
+                if has_voice_at(nav.backlog_cursor) {
+                    nav.backlog_focus_voice = !nav.backlog_focus_voice;
+                } else {
+                    nav.backlog_focus_voice = false;
+                }
+            }
+            NavKey::Space if count > 0 && has_voice_at(nav.backlog_cursor) => {
                 nav_actions.push(GuiAction::ReplayBacklogVoice(nav.backlog_cursor));
             }
-            NavKey::Confirm
-                if count > 0
-                    && model
-                        .entries
-                        .get(nav.backlog_cursor)
-                        .and_then(|e| e.snapshot.as_ref())
-                        .is_some() =>
-            {
-                nav_actions.push(GuiAction::JumpToBacklog(nav.backlog_cursor));
+            NavKey::Confirm if count > 0 => {
+                if nav.backlog_focus_voice && has_voice_at(nav.backlog_cursor) {
+                    nav_actions.push(GuiAction::ReplayBacklogVoice(nav.backlog_cursor));
+                } else {
+                    nav_actions.push(GuiAction::JumpToBacklog(nav.backlog_cursor));
+                }
             }
             _ => {}
         }
@@ -1418,6 +1436,12 @@ pub(crate) fn draw_backlog_ui(
     let modal_w = (screen.width() - 160.0).clamp(560.0, 820.0);
     let modal_h = (screen.height() - 120.0).clamp(360.0, 580.0);
     let scroll_target = std::mem::take(&mut nav.scroll_to_cursor);
+    let unlocked_list: Vec<_> = model
+        .chapters
+        .iter()
+        .copied()
+        .filter(|ch| model.unlocked_chapters.contains(ch.script))
+        .collect();
 
     egui::Area::new(Id::new("backlog_modal"))
         .order(Order::Foreground)
@@ -1432,6 +1456,33 @@ pub(crate) fn draw_backlog_ui(
                             .color(TEXT)
                             .strong(),
                     );
+                    if !unlocked_list.is_empty()
+                        && let Some(cur_script) = model.selected_chapter
+                    {
+                        ui.add_space(12.0);
+                        let cur_label = unlocked_list
+                            .iter()
+                            .find(|c| c.script.eq_ignore_ascii_case(cur_script))
+                            .map(|c| c.label(model.config.language))
+                            .unwrap_or(cur_script);
+                        let mut selected = cur_script.to_owned();
+                        egui::ComboBox::from_id_salt("backlog_chapter_select")
+                            .width(170.0)
+                            .selected_text(RichText::new(cur_label).size(12.5).color(TEXT))
+                            .show_ui(ui, |ui| {
+                                for ch in &unlocked_list {
+                                    let lbl = ch.label(model.config.language);
+                                    if ui
+                                        .selectable_value(&mut selected, ch.script.to_owned(), lbl)
+                                        .changed()
+                                    {
+                                        actions.push(GuiAction::SelectBacklogChapter(
+                                            ch.script.to_owned(),
+                                        ));
+                                    }
+                                }
+                            });
+                    }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if icon_close(ui).clicked() {
                             actions.push(GuiAction::CloseBacklog);
@@ -1453,19 +1504,28 @@ pub(crate) fn draw_backlog_ui(
                     );
                 } else {
                     egui::ScrollArea::vertical()
-                        .id_salt("backlog_scroll")
+                        .id_salt(("backlog_scroll", model.selected_chapter.unwrap_or("")))
                         .min_scrolled_height(list_h)
                         .max_height(list_h)
                         .auto_shrink([false, false])
                         .show(ui, |ui| {
                             for (idx, entry) in model.entries.iter().enumerate() {
                                 let focused = idx == nav.backlog_cursor;
-                                let resp = backlog_entry_row(ui, entry, focused, s, idx, actions);
+                                let voice_focused = focused && nav.backlog_focus_voice;
+                                let resp = backlog_entry_row(
+                                    ui,
+                                    entry,
+                                    focused,
+                                    voice_focused,
+                                    idx,
+                                    actions,
+                                );
                                 if focused && scroll_target {
                                     ui.scroll_to_rect(resp.rect.expand(16.0), None);
                                 }
-                                if resp.hovered() && pointer_moved {
+                                if resp.hovered() && pointer_moved && nav.backlog_cursor != idx {
                                     nav.backlog_cursor = idx;
+                                    nav.backlog_focus_voice = false;
                                 }
                                 if idx + 1 < model.entries.len() {
                                     ui.add_space(4.0);
@@ -1483,7 +1543,7 @@ fn backlog_entry_row(
     ui: &mut Ui,
     entry: &BacklogRecord,
     focused: bool,
-    s: &Strings,
+    voice_focused: bool,
     idx: usize,
     actions: &mut Vec<GuiAction>,
 ) -> Response {
@@ -1492,7 +1552,8 @@ fn backlog_entry_row(
     } else {
         Color32::TRANSPARENT
     };
-    let resp = Frame::NONE
+    let mut voice_clicked = false;
+    let inner = Frame::NONE
         .fill(fill)
         .corner_radius(CornerRadius::same(6))
         .inner_margin(Margin {
@@ -1511,17 +1572,13 @@ fn backlog_entry_row(
                 if !entry.chapter_label.is_empty() {
                     ui.label(RichText::new(&entry.chapter_label).size(11.5).color(MUTED));
                 }
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if entry.snapshot.is_some() && small_action_button(ui, s.backlog_jump).clicked()
-                    {
-                        actions.push(GuiAction::JumpToBacklog(idx));
-                    }
-                    if entry.voice_id.is_some()
-                        && small_action_button(ui, s.backlog_voice).clicked()
-                    {
-                        actions.push(GuiAction::ReplayBacklogVoice(idx));
-                    }
-                });
+                if entry.voice_id.is_some() {
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if speaker_icon_button(ui, voice_focused).clicked() {
+                            voice_clicked = true;
+                        }
+                    });
+                }
             });
             ui.add_space(4.0);
             ui.add(Label::new(RichText::new(&entry.text).size(14.0).color(TEXT)).wrap());
@@ -1534,24 +1591,59 @@ fn backlog_entry_row(
                 ui.add_space(3.0);
                 ui.add(Label::new(RichText::new(sec).size(12.5).color(SUB)).wrap());
             }
-        })
-        .response;
-    if focused {
+        });
+    let resp = inner.response.interact(Sense::click());
+    if voice_clicked {
+        actions.push(GuiAction::ReplayBacklogVoice(idx));
+    } else if resp.clicked() {
+        actions.push(GuiAction::JumpToBacklog(idx));
+    }
+    if focused && !voice_focused {
         let r = resp.rect;
         let bar = Rect::from_center_size(pos2(r.left() + 2.0, r.center().y), vec2(2.0, 24.0));
         ui.painter()
             .rect_filled(bar, CornerRadius::same(1), Color32::WHITE);
     }
-    resp
+    resp.on_hover_cursor(CursorIcon::PointingHand)
 }
 
-fn small_action_button(ui: &mut Ui, label: &str) -> Response {
-    let btn = egui::Button::new(RichText::new(label).size(11.5).color(SUB))
-        .fill(CARD)
-        .stroke(Stroke::new(1.0_f32, BORDER))
-        .corner_radius(CornerRadius::same(5))
-        .min_size(vec2(0.0, 22.0));
-    ui.add(btn).on_hover_cursor(CursorIcon::PointingHand)
+/// Minimal vector speaker icon button (no emoji font dependency).
+fn speaker_icon_button(ui: &mut Ui, focused: bool) -> Response {
+    let (rect, resp) = ui.allocate_exact_size(vec2(26.0, 22.0), Sense::click());
+    if ui.is_rect_visible(rect) {
+        let p = ui.painter();
+        if focused {
+            p.rect_filled(rect, CornerRadius::same(5), PRIMARY_FILL);
+        } else if resp.hovered() {
+            p.rect_filled(rect, CornerRadius::same(5), HOVER);
+        }
+        let fg = if focused {
+            PRIMARY_INK
+        } else if resp.hovered() {
+            Color32::WHITE
+        } else {
+            SUB
+        };
+        let cx = rect.center().x - 2.0;
+        let cy = rect.center().y;
+        // Speaker cone polygon.
+        let cone = vec![
+            pos2(cx - 5.5, cy - 2.5),
+            pos2(cx - 2.5, cy - 2.5),
+            pos2(cx + 1.0, cy - 5.5),
+            pos2(cx + 1.0, cy + 5.5),
+            pos2(cx - 2.5, cy + 2.5),
+            pos2(cx - 5.5, cy + 2.5),
+        ];
+        p.add(egui::Shape::convex_polygon(cone, fg, Stroke::NONE));
+        // Two crisp sound-wave strokes.
+        let stroke = Stroke::new(1.4_f32, fg);
+        p.line_segment([pos2(cx + 3.5, cy - 2.4), pos2(cx + 4.3, cy)], stroke);
+        p.line_segment([pos2(cx + 4.3, cy), pos2(cx + 3.5, cy + 2.4)], stroke);
+        p.line_segment([pos2(cx + 5.8, cy - 4.2), pos2(cx + 7.2, cy)], stroke);
+        p.line_segment([pos2(cx + 7.2, cy), pos2(cx + 5.8, cy + 4.2)], stroke);
+    }
+    resp.on_hover_cursor(CursorIcon::PointingHand)
 }
 
 fn subview_header(ui: &mut Ui, title: &str, back_label: &str, tab: &mut PauseTab) {
@@ -1619,6 +1711,7 @@ fn slot_grid(
     can_load: bool,
     cursor: &mut usize,
     pointer_moved: bool,
+    scroll_target: bool,
     s: &Strings,
     actions: &mut Vec<GuiAction>,
 ) {
@@ -1648,6 +1741,7 @@ fn slot_grid(
                     mode,
                     can_load,
                     focused,
+                    scroll_target,
                     &mut pending_del,
                     s,
                     actions,
@@ -1677,6 +1771,7 @@ fn slot_card(
     mode: SlotMode,
     can_load: bool,
     focused: bool,
+    scroll_target: bool,
     pending_del: &mut Option<usize>,
     s: &Strings,
     actions: &mut Vec<GuiAction>,
@@ -1767,6 +1862,9 @@ fn slot_card(
             });
         })
         .response;
+    if focused && scroll_target {
+        ui.scroll_to_rect(resp.rect.expand(12.0), None);
+    }
     resp.hovered()
 }
 
@@ -2436,8 +2534,6 @@ struct Strings {
     press_key: &'static str,
     backlog_title: &'static str,
     backlog_empty: &'static str,
-    backlog_voice: &'static str,
-    backlog_jump: &'static str,
     kb_advance: &'static str,
     kb_language: &'static str,
     kb_bilingual: &'static str,
@@ -2510,8 +2606,6 @@ const fn strings(lang: Language) -> &'static Strings {
             press_key: "按键…",
             backlog_title: "对话历史",
             backlog_empty: "暂无对话记录",
-            backlog_voice: "▶ 语音",
-            backlog_jump: "跳转",
             kb_advance: "推进 / 确认",
             kb_language: "切换语言",
             kb_bilingual: "双语字幕",
@@ -2565,8 +2659,6 @@ const fn strings(lang: Language) -> &'static Strings {
             press_key: "按鍵…",
             backlog_title: "對話歷史",
             backlog_empty: "暫無對話紀錄",
-            backlog_voice: "▶ 語音",
-            backlog_jump: "跳轉",
             kb_advance: "推進 / 確認",
             kb_language: "切換語言",
             kb_bilingual: "雙語字幕",
@@ -2620,8 +2712,6 @@ const fn strings(lang: Language) -> &'static Strings {
             press_key: "入力…",
             backlog_title: "バックログ",
             backlog_empty: "履歴はありません",
-            backlog_voice: "▶ 再生",
-            backlog_jump: "移動",
             kb_advance: "送り / 決定",
             kb_language: "言語切替",
             kb_bilingual: "二言語字幕",
@@ -2675,8 +2765,6 @@ const fn strings(lang: Language) -> &'static Strings {
             press_key: "Press…",
             backlog_title: "Backlog",
             backlog_empty: "No dialogue history yet",
-            backlog_voice: "▶ Voice",
-            backlog_jump: "Jump",
             kb_advance: "Advance / Confirm",
             kb_language: "Cycle Language",
             kb_bilingual: "Bilingual Sub",
@@ -2881,9 +2969,13 @@ mod tests {
                 snapshot: Some("SNAP2".into()),
             },
         ];
+        let unlocked: HashSet<String> = HashSet::new();
         let bm = BacklogModel {
             config: &cfg,
             entries: &entries,
+            chapters: &[],
+            unlocked_chapters: &unlocked,
+            selected_chapter: None,
         };
         let mut nav = GuiNav {
             backlog_cursor: 1,
@@ -2891,16 +2983,24 @@ mod tests {
         };
         let mut actions = Vec::new();
         let mut clicks = Vec::new();
-        nav.pending_keys
-            .extend([NavKey::Up, NavKey::Space, NavKey::Confirm]);
+        // Up -> row 0 (default focus = Jump), Confirm jumps; Right toggles to Voice, Confirm plays voice; Left toggles back to Jump.
+        nav.pending_keys.extend([
+            NavKey::Up,
+            NavKey::Confirm,
+            NavKey::Right,
+            NavKey::Confirm,
+            NavKey::Left,
+            NavKey::Confirm,
+        ]);
         run_once(&ctx, |c| {
             draw_backlog_ui(c, &bm, &mut nav, &mut actions, &mut clicks)
         });
         assert_eq!(
             actions,
             vec![
+                GuiAction::JumpToBacklog(0),
                 GuiAction::ReplayBacklogVoice(0),
-                GuiAction::JumpToBacklog(0)
+                GuiAction::JumpToBacklog(0),
             ]
         );
     }

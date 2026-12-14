@@ -114,6 +114,7 @@ fn run(cli: Cli) -> Result<(), String> {
 }
 
 fn main() -> ExitCode {
+    steam::prepare_env();
     let cli = Cli::parse();
     init_tracing();
     match run(cli) {

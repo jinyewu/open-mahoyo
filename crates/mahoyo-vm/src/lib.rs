@@ -8,4 +8,4 @@ mod tests;
 mod vm;
 
 pub use demo::DemoEngine;
-pub use vm::MahoyoRuntime;
+pub use vm::{MahoyoRuntime, ScriptDialogueLine};

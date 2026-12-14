@@ -751,7 +751,15 @@ impl Renderer {
                 .copied()
                 .unwrap_or(wgpu::CompositeAlphaMode::Auto)
         };
-        let overlay_format = format.remove_srgb_suffix();
+        let supports_view_formats = adapter
+            .get_downlevel_capabilities()
+            .flags
+            .contains(wgpu::DownlevelFlags::SURFACE_VIEW_FORMATS);
+        let overlay_format = if supports_view_formats && format.is_srgb() {
+            format.remove_srgb_suffix()
+        } else {
+            format
+        };
         let view_formats = if overlay_format != format {
             vec![overlay_format]
         } else {

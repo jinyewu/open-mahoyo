@@ -60,6 +60,8 @@ pub(super) struct Tween {
 pub(super) struct State {
     pub scene: SceneSnapshot,
     pub language: Language,
+    #[serde(default)]
+    pub secondary_language: Option<Language>,
     pub wait: Wait,
     #[serde(default)]
     pub sprites: BTreeMap<u32, crate::stage::Sprite>,
@@ -323,6 +325,7 @@ impl MahoyoRuntime {
                     ..SceneSnapshot::default()
                 },
                 language,
+                secondary_language: None,
                 wait: Wait::Ready,
                 sprites: BTreeMap::new(),
                 entry: None,
@@ -411,10 +414,24 @@ impl MahoyoRuntime {
                     .map(str::to_owned);
                 (speaker, line.as_str())
             };
+            let sec_lang = self.state.secondary_language.filter(|&s| s != lang);
+            let sec_text = sec_lang.and_then(|sl| {
+                let resolved = self.resolve(raw, sl).ok()?;
+                let text = if self.source.is_none() {
+                    resolved
+                        .split_once('|')
+                        .map_or(resolved.as_str(), |(_, line)| line)
+                } else {
+                    resolved.as_str()
+                };
+                Some(text.to_owned())
+            });
             if let Some(dialogue) = &mut self.state.scene.dialogue {
                 dialogue.language = lang;
                 dialogue.speaker = speaker;
                 dialogue.text = text.into();
+                dialogue.secondary_language = sec_text.as_ref().and(sec_lang);
+                dialogue.secondary_text = sec_text;
             }
         }
         self.state.language = lang;
@@ -473,6 +490,8 @@ impl MahoyoRuntime {
                             speaker: Some("CHS".into()),
                             text: error.to_string(),
                             language: self.language(),
+                            secondary_text: None,
+                            secondary_language: None,
                             page_break: true,
                             voice_id: None,
                             reveal_progress: 1.,
@@ -550,6 +569,10 @@ impl Engine for MahoyoRuntime {
                 InputEvent::Advance => {}
                 InputEvent::SelectChoice(index) => self.select(index),
                 InputEvent::SetLanguage(lang) => self.localize(lang)?,
+                InputEvent::SetSecondaryLanguage(sec) => {
+                    self.state.secondary_language = sec;
+                    self.localize(self.state.language)?;
+                }
                 InputEvent::QuickSave(slot) => {
                     self.slots.insert(slot, self.save_state()?);
                 }

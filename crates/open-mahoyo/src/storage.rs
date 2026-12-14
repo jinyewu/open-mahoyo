@@ -1,6 +1,9 @@
 //! Launcher preferences, Steam installation discovery, and save files.
 
-use crate::state::{AppConfig, ChapterEntry, GameDirStatus, NUM_SAVE_SLOTS, SaveSlotInfo};
+use crate::state::{
+    AppConfig, BacklogRecord, ChapterEntry, GameDirStatus, NUM_SAVE_SLOTS, ProgressData,
+    SaveSlotInfo,
+};
 use mahoyo_assets::SteamAssetSource;
 use mahoyo_core::{Language, SceneSnapshot};
 use serde::{Serialize, de::DeserializeOwned};
@@ -42,6 +45,22 @@ pub fn save_path(name: &str) -> PathBuf {
 
 pub fn config_path() -> PathBuf {
     app_data_dir().join("config.json")
+}
+
+pub fn progress_path() -> PathBuf {
+    app_data_dir().join("progress.json")
+}
+
+pub fn backlog_path_for(save_file: &Path) -> PathBuf {
+    save_file.with_extension("backlog.json")
+}
+
+pub fn load_backlog(save_file: &Path) -> Vec<BacklogRecord> {
+    read_json(&backlog_path_for(save_file)).unwrap_or_default()
+}
+
+pub fn write_backlog(save_file: &Path, entries: &[BacklogRecord]) -> Result<(), String> {
+    write_json(&backlog_path_for(save_file), &entries)
 }
 
 pub fn write_file_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
@@ -224,27 +243,94 @@ pub fn available_chapters(source: &SteamAssetSource) -> Vec<ChapterEntry> {
         .collect()
 }
 
-pub fn chapter_label_for_script(script: &str, lang: Language) -> String {
+/// Maps any scene script (e.g. `8_4.chs`, `5b_16.chs`) to its canonical [`CHAPTERS`] entry.
+pub fn chapter_entry_for_script(script: &str) -> Option<ChapterEntry> {
     let name = script.to_ascii_lowercase();
     let stem = name.strip_suffix(".chs").unwrap_or(&name);
     let exact = CHAPTERS
         .iter()
         .find(|entry| entry.script.strip_suffix(".chs") == Some(stem));
     // Saves may be in later scenes, including the second half of chapter 5.
-    let entry = exact.or_else(|| {
-        let (chapter, scene) = stem.split_once('_')?;
-        if !scene.starts_with(|c: char| c.is_ascii_digit()) {
-            return None;
-        }
-        let chapter = if chapter == "5b" { "5a" } else { chapter };
-        CHAPTERS.iter().find(|entry| {
-            entry
-                .script
-                .split_once('_')
-                .is_some_and(|(id, _)| id == chapter)
+    exact
+        .or_else(|| {
+            let (chapter, scene) = stem.split_once('_')?;
+            if !scene.starts_with(|c: char| c.is_ascii_digit()) {
+                return None;
+            }
+            let chapter = if chapter == "5b" { "5a" } else { chapter };
+            CHAPTERS.iter().find(|entry| {
+                entry
+                    .script
+                    .split_once('_')
+                    .is_some_and(|(id, _)| id == chapter)
+            })
         })
-    });
-    entry.map_or(script, |entry| entry.label(lang)).to_owned()
+        .copied()
+}
+
+pub fn chapter_label_for_script(script: &str, lang: Language) -> String {
+    chapter_entry_for_script(script)
+        .map_or(script, |entry| entry.label(lang))
+        .to_owned()
+}
+
+fn save_progress_set(unlocked: &HashSet<String>) -> Result<(), String> {
+    let mut list: Vec<String> = unlocked.iter().cloned().collect();
+    list.sort();
+    write_json(
+        &progress_path(),
+        &ProgressData {
+            unlocked_chapters: list,
+        },
+    )
+}
+
+/// Loads unlocked chapters from `progress.json`. On first migration (when `progress.json`
+/// does not exist yet), seeds chapters up to the furthest existing save slot / auto-save.
+pub fn load_progress() -> HashSet<String> {
+    if let Some(data) = read_json::<ProgressData>(&progress_path()) {
+        let mut set: HashSet<String> = data.unlocked_chapters.into_iter().collect();
+        if set.is_empty()
+            && let Some(first) = CHAPTERS.first()
+        {
+            set.insert(first.script.to_owned());
+        }
+        return set;
+    }
+
+    let mut highest_idx = 0usize;
+    let mut check_info = |info: &SaveSlotInfo| {
+        if let Some(entry) = chapter_entry_for_script(&info.script_name)
+            && let Some(idx) = CHAPTERS.iter().position(|c| c.script == entry.script)
+        {
+            highest_idx = highest_idx.max(idx);
+        }
+    };
+    if let Some(auto) = load_auto_save_meta() {
+        check_info(&auto);
+    }
+    for info in list_save_slots().into_iter().flatten() {
+        check_info(&info);
+    }
+    let set: HashSet<String> = CHAPTERS
+        .iter()
+        .take(highest_idx + 1)
+        .map(|c| c.script.to_owned())
+        .collect();
+    let _ = save_progress_set(&set);
+    set
+}
+
+/// Marks the chapter owning `script` as unlocked and persists `progress.json` if newly added.
+pub fn unlock_chapter_for_script(unlocked: &mut HashSet<String>, script: &str) -> bool {
+    let Some(entry) = chapter_entry_for_script(script) else {
+        return false;
+    };
+    if unlocked.insert(entry.script.to_owned()) {
+        let _ = save_progress_set(unlocked);
+        return true;
+    }
+    false
 }
 
 pub fn slot_save_path(slot: usize) -> PathBuf {
@@ -332,7 +418,8 @@ pub fn read_slot_save(slot: usize) -> Result<Vec<u8>, String> {
 
 pub fn delete_slot_save(slot: usize) -> Result<(), String> {
     check_slot(slot)?;
-    for path in [slot_save_path(slot), slot_meta_path(slot)] {
+    let sav = slot_save_path(slot);
+    for path in [sav.clone(), slot_meta_path(slot), backlog_path_for(&sav)] {
         if let Err(e) = fs::remove_file(&path)
             && e.kind() != io::ErrorKind::NotFound
         {
@@ -465,6 +552,8 @@ mod tests {
                 speaker: Some("Test".into()),
                 text: format!("  Hello\n\t\0{} ", "雪".repeat(70)),
                 language: Language::En,
+                secondary_text: None,
+                secondary_language: None,
                 page_break: false,
                 voice_id: None,
                 reveal_progress: 1.0,
@@ -532,5 +621,49 @@ mod tests {
         assert_eq!(chapter_label_for_script("5b_16.chs", En), "Chapter 5");
         assert_eq!(chapter_label_for_script("D_9.CHS", En), "Chapter 13");
         assert_eq!(chapter_label_for_script("extra.chs", En), "extra.chs");
+    }
+
+    #[test]
+    fn progress_seeds_from_existing_saves_and_unlocks_incrementally() {
+        let _fixture = Fixture::new();
+        // Existing auto-save at Chapter 3 should unlock Prologue..Chapter 3, not Chapter 4+.
+        let scene = SceneSnapshot {
+            script_name: "3_4.chs".into(),
+            ..SceneSnapshot::default()
+        };
+        let info = build_slot_info(0, &scene, Language::ZhHans);
+        write_auto_save_meta(&info).unwrap();
+
+        let mut unlocked = load_progress();
+        assert!(unlocked.contains("start_script.chs"));
+        assert!(unlocked.contains("1_0.chs"));
+        assert!(unlocked.contains("3_1.chs"));
+        assert!(!unlocked.contains("4_1.chs"));
+        assert!(!unlocked.contains("d_1.chs"));
+
+        assert!(unlock_chapter_for_script(&mut unlocked, "4_2.chs"));
+        assert!(!unlock_chapter_for_script(&mut unlocked, "4_5.chs"));
+        assert!(load_progress().contains("4_1.chs"));
+        assert!(!load_progress().contains("5a_1.chs"));
+    }
+
+    #[test]
+    fn backlog_round_trips_alongside_save_file() {
+        let _fixture = Fixture::new();
+        let save = save_path("game-auto");
+        let records = vec![BacklogRecord {
+            script_name: "1_0.chs".into(),
+            chapter_label: "第 1 章".into(),
+            pc: 42,
+            speaker: Some("苍崎青子".into()),
+            text: "你好".into(),
+            language: Language::ZhHans,
+            secondary_text: Some("こんにちは".into()),
+            secondary_language: Some(Language::Ja),
+            voice_id: Some("a01_0001.hw".into()),
+            snapshot: Some("OPEN_MAHOYO_SAV_V1\n{}".into()),
+        }];
+        write_backlog(&save, &records).unwrap();
+        assert_eq!(load_backlog(&save), records);
     }
 }

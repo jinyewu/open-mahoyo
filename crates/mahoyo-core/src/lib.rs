@@ -253,6 +253,10 @@ pub struct Dialogue {
     pub speaker: Option<String>,
     pub text: String,
     pub language: Language,
+    #[serde(default)]
+    pub secondary_text: Option<String>,
+    #[serde(default)]
+    pub secondary_language: Option<Language>,
     pub page_break: bool,
     pub voice_id: Option<AssetId>,
     /// Text reveal fraction in `[0.0, 1.0]`.
@@ -331,6 +335,7 @@ pub enum InputEvent {
     Advance,
     SelectChoice(usize),
     SetLanguage(Language),
+    SetSecondaryLanguage(Option<Language>),
     SkipHeld(bool),
     ToggleAuto,
     QuickSave(u32),

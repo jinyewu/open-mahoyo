@@ -13,6 +13,7 @@ pub enum Action {
     MoveChoice(isize),
     SkipMovie,
     CycleLanguage,
+    ToggleBilingual,
     QuickSave,
     QuickLoad,
     ToggleAuto,
@@ -157,6 +158,7 @@ pub fn key_action(
         return match action {
             BindableAction::Advance => confirm_action(status, choices, hovered),
             BindableAction::CycleLanguage => Some(Action::CycleLanguage),
+            BindableAction::ToggleBilingual => Some(Action::ToggleBilingual),
             BindableAction::Backlog => Some(Action::ToggleBacklog),
             BindableAction::HideUi => Some(Action::ToggleHideUi),
             BindableAction::ToggleHint => Some(Action::ToggleHint),

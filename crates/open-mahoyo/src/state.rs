@@ -2,6 +2,7 @@
 
 use mahoyo_core::Language;
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::path::PathBuf;
 
 /// Number of manual player save slots exposed in the GUI.
@@ -12,6 +13,7 @@ pub const NUM_SAVE_SLOTS: usize = 8;
 pub enum BindableAction {
     Advance,
     CycleLanguage,
+    ToggleBilingual,
     Backlog,
     HideUi,
     ToggleHint,
@@ -23,9 +25,10 @@ pub enum BindableAction {
 }
 
 impl BindableAction {
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 11] = [
         Self::Advance,
         Self::CycleLanguage,
+        Self::ToggleBilingual,
         Self::Backlog,
         Self::HideUi,
         Self::ToggleHint,
@@ -43,6 +46,7 @@ impl BindableAction {
 pub struct KeyBindings {
     pub advance: String,
     pub cycle_language: String,
+    pub bilingual: String,
     pub backlog: String,
     pub hide_ui: String,
     pub toggle_hint: String,
@@ -58,6 +62,7 @@ impl Default for KeyBindings {
         Self {
             advance: "Space".into(),
             cycle_language: "L".into(),
+            bilingual: "D".into(),
             backlog: "B".into(),
             hide_ui: "V".into(),
             toggle_hint: "H".into(),
@@ -75,6 +80,7 @@ impl KeyBindings {
         match action {
             BindableAction::Advance => &self.advance,
             BindableAction::CycleLanguage => &self.cycle_language,
+            BindableAction::ToggleBilingual => &self.bilingual,
             BindableAction::Backlog => &self.backlog,
             BindableAction::HideUi => &self.hide_ui,
             BindableAction::ToggleHint => &self.toggle_hint,
@@ -90,6 +96,7 @@ impl KeyBindings {
         match action {
             BindableAction::Advance => &mut self.advance,
             BindableAction::CycleLanguage => &mut self.cycle_language,
+            BindableAction::ToggleBilingual => &mut self.bilingual,
             BindableAction::Backlog => &mut self.backlog,
             BindableAction::HideUi => &mut self.hide_ui,
             BindableAction::ToggleHint => &mut self.toggle_hint,
@@ -129,6 +136,7 @@ impl KeyBindings {
 pub struct AppConfig {
     pub game_dir: Option<PathBuf>,
     pub language: Language,
+    pub secondary_language: Option<Language>,
     pub bgm_volume: f32,
     pub se_volume: f32,
     pub voice_volume: f32,
@@ -141,6 +149,7 @@ impl Default for AppConfig {
         Self {
             game_dir: None,
             language: Language::ZhHans,
+            secondary_language: None,
             bgm_volume: 0.85,
             se_volume: 0.90,
             voice_volume: 1.0,
@@ -148,6 +157,33 @@ impl Default for AppConfig {
             keybindings: KeyBindings::default(),
         }
     }
+}
+
+/// Persisted dialogue history entry (with optional voice replay ID and exact VM snapshot).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BacklogRecord {
+    pub script_name: String,
+    pub chapter_label: String,
+    pub pc: usize,
+    pub speaker: Option<String>,
+    pub text: String,
+    pub language: Language,
+    #[serde(default)]
+    pub secondary_text: Option<String>,
+    #[serde(default)]
+    pub secondary_language: Option<Language>,
+    #[serde(default)]
+    pub voice_id: Option<String>,
+    /// UTF-8 serialized VM snapshot (`Engine::save_state()`) for jumping back to this exact line.
+    #[serde(default)]
+    pub snapshot: Option<String>,
+}
+
+/// Persisted chapter unlock progress (`progress.json`).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ProgressData {
+    pub unlocked_chapters: Vec<String>,
 }
 
 /// Validation result for the currently configured Steam 1.1 game directory.
@@ -222,7 +258,15 @@ pub struct LauncherModel<'a> {
     pub auto_save_hint: Option<&'a SaveSlotInfo>,
     pub slots: &'a [Option<SaveSlotInfo>],
     pub chapters: &'a [ChapterEntry],
+    pub unlocked_chapters: &'a HashSet<String>,
     pub status_message: Option<&'a str>,
+}
+
+/// Read-only view passed from `app.rs` into `gui.rs` when rendering the interactive Backlog modal.
+#[derive(Debug, Clone, Copy)]
+pub struct BacklogModel<'a> {
+    pub config: &'a AppConfig,
+    pub entries: &'a [BacklogRecord],
 }
 
 /// Read-only view passed from `app.rs` into `gui.rs` when rendering the in-game `Esc` overlay.
@@ -246,9 +290,13 @@ pub enum GuiAction {
     LoadSlot(usize),
     DeleteSlot(usize),
     SetLanguage(Language),
+    SetSecondaryLanguage(Option<Language>),
     SetVolumes { bgm: f32, se: f32, voice: f32 },
     SetFullscreen(bool),
     ResetKeyBindings,
+    CloseBacklog,
+    ReplayBacklogVoice(usize),
+    JumpToBacklog(usize),
     ResumeGame,
     ReturnToLauncher,
     Quit,

@@ -4,8 +4,8 @@
 use crate::gui::{GuiLayer, NavKey};
 use crate::input::{Action, confirm_action, key_action, key_to_binding, next_language};
 use crate::state::{
-    AppConfig, ChapterEntry, GameDirStatus, GuiAction, KeyBindings, LauncherModel, PauseModel,
-    SaveSlotInfo,
+    AppConfig, BacklogModel, BacklogRecord, BindableAction, ChapterEntry, GameDirStatus, GuiAction,
+    KeyBindings, LauncherModel, PauseModel, SaveSlotInfo,
 };
 use crate::storage;
 use mahoyo_assets::{SteamAssetSource, SyntheticAssetSource};
@@ -15,10 +15,9 @@ use mahoyo_core::{
 };
 use mahoyo_media::{Bus, MediaPlayer};
 use mahoyo_render::{FrameStatus, Renderer};
-use mahoyo_text::{
-    BacklogEntry, BacklogView, DialogueRenderer, UiFrame, UiMessage, hit_test_choice,
-};
+use mahoyo_text::{DialogueRenderer, UiFrame, UiMessage, hit_test_choice, sanitize_hunex_text};
 use mahoyo_vm::{DemoEngine, MahoyoRuntime};
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -74,11 +73,11 @@ struct PlaySession {
     halted: bool,
     show_hint: bool,
     hide_ui: bool,
-    backlog: Vec<BacklogEntry>,
+    backlog: Vec<BacklogRecord>,
     backlog_open: bool,
-    backlog_scroll: usize,
     scroll_accum: f32,
     last_logged_key: Option<(String, usize)>,
+    last_unlocked_script: String,
     pause_open: bool,
     is_demo: bool,
     auto_save_dirty: bool,
@@ -103,6 +102,8 @@ struct App {
     launcher_logo_img: Option<RgbaImage>,
     artwork_dirty: bool,
     chapters: Vec<ChapterEntry>,
+    unlocked_chapters: HashSet<String>,
+    last_secondary_language: Language,
     slots: Vec<Option<SaveSlotInfo>>,
     has_auto_save: bool,
     auto_save_hint: Option<SaveSlotInfo>,
@@ -125,10 +126,15 @@ pub fn run(mode: LaunchMode, opts: RunOptions) -> Result<(), String> {
     let mut ui = DialogueRenderer::with_system_fonts();
     if ui.has_fonts() {
         ui.warm_up(config.language);
+        if let Some(sec) = config.secondary_language {
+            ui.warm_up(sec);
+        }
     } else {
         warn!("no system CJK fonts found; dialogue text will not be drawn");
     }
 
+    let last_secondary_language = config.secondary_language.unwrap_or(Language::Ja);
+    let unlocked_chapters = storage::load_progress();
     let mut app = App {
         config,
         opts,
@@ -144,6 +150,8 @@ pub fn run(mode: LaunchMode, opts: RunOptions) -> Result<(), String> {
         launcher_logo_img: None,
         artwork_dirty: true,
         chapters: Vec::new(),
+        unlocked_chapters,
+        last_secondary_language,
         slots: Vec::new(),
         has_auto_save: false,
         auto_save_hint: None,
@@ -306,17 +314,20 @@ impl App {
         let auto_path = storage::save_path("game-auto");
         let mut auto_save_dirty = !auto_path.exists();
         let mut initial_toast = None;
+        let mut restored_backlog: Vec<BacklogRecord> = Vec::new();
 
         if let Some(slot) = load_slot {
             let bytes = storage::read_slot_save(slot)?;
             engine
                 .load_state(&bytes)
                 .map_err(|e| format!("failed to load slot {slot}: {e}"))?;
+            restored_backlog = storage::load_backlog(&storage::slot_save_path(slot));
             auto_save_dirty = true;
             initial_toast = Some(UiMessage::QuickLoaded);
         } else if resume_auto && let Ok(bytes) = std::fs::read(&auto_path) {
             match engine.load_state(&bytes) {
                 Ok(()) => {
+                    restored_backlog = storage::load_backlog(&auto_path);
                     auto_save_dirty = true;
                     initial_toast = Some(UiMessage::AutoResumed);
                     info!(path = %auto_path.display(), "resumed from auto-save");
@@ -335,6 +346,11 @@ impl App {
         }
 
         let scene = engine.current_snapshot();
+        storage::unlock_chapter_for_script(&mut self.unlocked_chapters, &scene.script_name);
+        let initial_script = scene.script_name.clone();
+        let last_logged_key = restored_backlog
+            .last()
+            .map(|e| (e.script_name.clone(), e.pc));
         let assets: Arc<dyn AssetSource> = source;
         let media = self.new_media(Arc::clone(&assets));
         let mut play = PlaySession {
@@ -346,7 +362,9 @@ impl App {
                 media: Vec::new(),
                 status: RunStatus::Running,
             },
-            pending: Vec::new(),
+            pending: vec![InputEvent::SetSecondaryLanguage(
+                self.config.secondary_language,
+            )],
             last_tick: None,
             accumulator: Duration::ZERO,
             hovered: None,
@@ -354,11 +372,11 @@ impl App {
             halted: false,
             show_hint: false,
             hide_ui: false,
-            backlog: Vec::new(),
+            backlog: restored_backlog,
             backlog_open: false,
-            backlog_scroll: 0,
             scroll_accum: 0.0,
-            last_logged_key: None,
+            last_logged_key,
+            last_unlocked_script: initial_script,
             pause_open: false,
             is_demo: false,
             auto_save_dirty,
@@ -399,7 +417,9 @@ impl App {
                 media: Vec::new(),
                 status: RunStatus::Running,
             },
-            pending: Vec::new(),
+            pending: vec![InputEvent::SetSecondaryLanguage(
+                self.config.secondary_language,
+            )],
             last_tick: None,
             accumulator: Duration::ZERO,
             hovered: None,
@@ -409,9 +429,9 @@ impl App {
             hide_ui: false,
             backlog: Vec::new(),
             backlog_open: false,
-            backlog_scroll: 0,
             scroll_accum: 0.0,
             last_logged_key: None,
+            last_unlocked_script: String::new(),
             pause_open: false,
             is_demo: true,
             auto_save_dirty: false,
@@ -444,6 +464,7 @@ impl App {
         {
             let info = storage::build_slot_info(0, &play.out.scene, self.config.language);
             let _ = storage::write_auto_save_meta(&info);
+            let _ = storage::write_backlog(path, &play.backlog);
             info!(path = %path.display(), "auto-saved on exit");
         }
     }
@@ -500,7 +521,35 @@ impl App {
         }
         if let Some(play) = self.play.as_mut() {
             play.auto_save_dirty = true;
-            play.pending.push(InputEvent::SetLanguage(lang));
+            if play.pause_open {
+                let _ = play
+                    .engine
+                    .step(Duration::ZERO, &[InputEvent::SetLanguage(lang)]);
+                play.out.scene = play.engine.current_snapshot();
+                play.record_backlog(lang);
+            } else {
+                play.pending.push(InputEvent::SetLanguage(lang));
+            }
+        }
+        self.save_config_quiet();
+    }
+
+    fn set_secondary_language(&mut self, sec: Option<Language>) {
+        self.config.secondary_language = sec;
+        if let Some(lang) = sec {
+            self.last_secondary_language = lang;
+            self.ui.warm_up(lang);
+        }
+        if let Some(play) = self.play.as_mut() {
+            if play.pause_open {
+                let _ = play
+                    .engine
+                    .step(Duration::ZERO, &[InputEvent::SetSecondaryLanguage(sec)]);
+                play.out.scene = play.engine.current_snapshot();
+                play.record_backlog(self.config.language);
+            } else {
+                play.pending.push(InputEvent::SetSecondaryLanguage(sec));
+            }
         }
         self.save_config_quiet();
     }
@@ -554,7 +603,12 @@ impl App {
                                         &play.out.scene,
                                         self.config.language,
                                     );
-                                    storage::write_slot_save(slot, &bytes, &info)
+                                    storage::write_slot_save(slot, &bytes, &info)?;
+                                    let _ = storage::write_backlog(
+                                        &storage::slot_save_path(slot),
+                                        &play.backlog,
+                                    );
+                                    Ok(())
                                 })
                         }
                     } else {
@@ -583,6 +637,7 @@ impl App {
                     Err(err) => self.status_message = Some(err),
                 },
                 GuiAction::SetLanguage(lang) => self.set_language(lang),
+                GuiAction::SetSecondaryLanguage(sec) => self.set_secondary_language(sec),
                 GuiAction::SetVolumes { bgm, se, voice } => {
                     self.config.bgm_volume = bgm.clamp(0.0, 1.0);
                     self.config.se_volume = se.clamp(0.0, 1.0);
@@ -597,6 +652,29 @@ impl App {
                     self.config.keybindings = KeyBindings::default();
                     self.save_config_quiet();
                 }
+                GuiAction::CloseBacklog => {
+                    if let Some(play) = self.play.as_mut() {
+                        play.backlog_open = false;
+                        play.scroll_accum = 0.0;
+                        play.last_tick = Some(Instant::now());
+                        play.accumulator = Duration::ZERO;
+                    }
+                }
+                GuiAction::ReplayBacklogVoice(idx) => {
+                    if let Some(play) = self.play.as_mut()
+                        && let Some(voice) = play
+                            .backlog
+                            .get(idx)
+                            .and_then(|e| e.voice_id.as_ref())
+                            .cloned()
+                    {
+                        play.media.apply(&[MediaCommand::PlayVoice {
+                            asset: AssetId::new(voice),
+                            volume: 1.0,
+                        }]);
+                    }
+                }
+                GuiAction::JumpToBacklog(idx) => self.jump_to_backlog(idx),
                 GuiAction::ResumeGame => {
                     if let Some(play) = self.play.as_mut() {
                         play.pause_open = false;
@@ -648,10 +726,18 @@ impl App {
                         gui.set_language(lang);
                     }
                 }
-                play.backlog.clear();
-                play.backlog_scroll = 0;
-                play.last_logged_key = None;
+                let restored = storage::load_backlog(&storage::slot_save_path(slot));
+                play.last_logged_key = restored.last().map(|e| (e.script_name.clone(), e.pc));
+                play.backlog = restored;
                 play.out.scene = play.engine.current_snapshot();
+                play.last_unlocked_script = play.out.scene.script_name.clone();
+                storage::unlock_chapter_for_script(
+                    &mut self.unlocked_chapters,
+                    &play.out.scene.script_name,
+                );
+                play.pending.push(InputEvent::SetSecondaryLanguage(
+                    self.config.secondary_language,
+                ));
                 play.auto_save_dirty = true;
                 play.halted = false;
                 play.hovered = None;
@@ -671,6 +757,55 @@ impl App {
         }
     }
 
+    fn jump_to_backlog(&mut self, idx: usize) {
+        let Some(play) = self.play.as_mut() else {
+            return;
+        };
+        let Some(snapshot) = play
+            .backlog
+            .get(idx)
+            .and_then(|e| e.snapshot.as_ref())
+            .cloned()
+        else {
+            return;
+        };
+        match play.engine.load_state(snapshot.as_bytes()) {
+            Ok(()) => {
+                play.media.apply(&[
+                    MediaCommand::StopVoice,
+                    MediaCommand::StopSe { channel: None },
+                ]);
+                play.media.stop_movie();
+                if let Some(r) = &mut self.renderer {
+                    r.clear_video_frame();
+                }
+                play.backlog.truncate(idx + 1);
+                play.last_logged_key = play.backlog.last().map(|e| (e.script_name.clone(), e.pc));
+                play.out.scene = play.engine.current_snapshot();
+                play.last_unlocked_script = play.out.scene.script_name.clone();
+                storage::unlock_chapter_for_script(
+                    &mut self.unlocked_chapters,
+                    &play.out.scene.script_name,
+                );
+                play.pending
+                    .push(InputEvent::SetLanguage(self.config.language));
+                play.pending.push(InputEvent::SetSecondaryLanguage(
+                    self.config.secondary_language,
+                ));
+                play.auto_save_dirty = true;
+                play.halted = false;
+                play.hovered = None;
+                play.backlog_open = false;
+                play.scroll_accum = 0.0;
+                play.last_tick = Some(Instant::now());
+                play.accumulator = Duration::ZERO;
+            }
+            Err(err) => {
+                error!(%err, idx, "backlog jump failed");
+            }
+        }
+    }
+
     fn perform_game_action(&mut self, action: Action) {
         let lang = self.config.language;
         let Some(play) = self.play.as_mut() else {
@@ -682,15 +817,14 @@ impl App {
             return;
         }
         if play.backlog_open {
-            match action {
-                Action::ToggleBacklog | Action::ToggleHideUi | Action::TogglePause => {
-                    play.backlog_open = false;
-                    play.scroll_accum = 0.0;
-                    play.last_tick = Some(Instant::now());
-                    play.accumulator = Duration::ZERO;
-                }
-                Action::ScrollBacklog(delta) => play.scroll_backlog(delta),
-                _ => {}
+            if matches!(
+                action,
+                Action::ToggleBacklog | Action::ToggleHideUi | Action::TogglePause
+            ) {
+                play.backlog_open = false;
+                play.scroll_accum = 0.0;
+                play.last_tick = Some(Instant::now());
+                play.accumulator = Duration::ZERO;
             }
             return;
         }
@@ -760,6 +894,18 @@ impl App {
                 }
                 info!(lang = %next, "language switched");
             }
+            Action::ToggleBilingual => {
+                let next = if self.config.secondary_language.is_some() {
+                    None
+                } else if self.last_secondary_language != self.config.language {
+                    Some(self.last_secondary_language)
+                } else if self.config.language == Language::Ja {
+                    Some(Language::ZhHans)
+                } else {
+                    Some(Language::Ja)
+                };
+                self.set_secondary_language(next);
+            }
             Action::QuickSave => self.quick_save(),
             Action::QuickLoad => self.quick_load(),
             Action::ToggleAuto => {
@@ -787,17 +933,23 @@ impl App {
             Action::ToggleBacklog => {
                 if play.out.status != RunStatus::PlayingMovie {
                     play.backlog_open = true;
-                    play.backlog_scroll = 0;
                     play.scroll_accum = 0.0;
                     play.pending.push(InputEvent::SkipHeld(false));
+                    let len = play.backlog.len();
+                    if let Some(gui) = &mut self.gui {
+                        gui.open_backlog(len);
+                    }
                 }
             }
             Action::ScrollBacklog(delta) if delta > 0 => {
                 if play.out.status != RunStatus::PlayingMovie {
                     play.backlog_open = true;
-                    play.backlog_scroll = 0;
                     play.scroll_accum = 0.0;
                     play.pending.push(InputEvent::SkipHeld(false));
+                    let len = play.backlog.len();
+                    if let Some(gui) = &mut self.gui {
+                        gui.open_backlog(len);
+                    }
                 }
             }
             Action::ScrollBacklog(_) => {}
@@ -826,6 +978,7 @@ impl App {
             .and_then(|bytes| storage::write_file_atomic(path, &bytes));
         match result {
             Ok(()) => {
+                let _ = storage::write_backlog(path, &play.backlog);
                 info!(path = %path.display(), "quick saved");
                 play.notify(lang, UiMessage::QuickSaved);
             }
@@ -870,10 +1023,18 @@ impl App {
                     }
                 }
                 let lang = self.config.language;
-                play.backlog.clear();
-                play.backlog_scroll = 0;
-                play.last_logged_key = None;
+                let restored = storage::load_backlog(&path);
+                play.last_logged_key = restored.last().map(|e| (e.script_name.clone(), e.pc));
+                play.backlog = restored;
                 play.out.scene = play.engine.current_snapshot();
+                play.last_unlocked_script = play.out.scene.script_name.clone();
+                storage::unlock_chapter_for_script(
+                    &mut self.unlocked_chapters,
+                    &play.out.scene.script_name,
+                );
+                play.pending.push(InputEvent::SetSecondaryLanguage(
+                    self.config.secondary_language,
+                ));
                 play.auto_save_dirty = true;
                 play.halted = false;
                 play.hovered = None;
@@ -888,7 +1049,9 @@ impl App {
     }
 
     fn gui_active(&self) -> bool {
-        self.play.as_ref().is_none_or(|p| p.pause_open)
+        self.play
+            .as_ref()
+            .is_none_or(|p| p.pause_open || p.backlog_open)
     }
 
     fn redraw(&mut self, event_loop: &ActiveEventLoop) {
@@ -918,6 +1081,7 @@ impl App {
             auto_save_hint: self.auto_save_hint.as_ref(),
             slots: &self.slots,
             chapters: &self.chapters,
+            unlocked_chapters: &self.unlocked_chapters,
             status_message: self.status_message.as_deref(),
         };
         let (output, actions) = gui.run_launcher(&window, &model);
@@ -1008,24 +1172,34 @@ impl App {
                 if steps == MAX_STEPS_PER_FRAME {
                     play.accumulator = Duration::ZERO;
                 }
+                if !play.is_demo
+                    && !play.out.scene.script_name.is_empty()
+                    && play.out.scene.script_name != play.last_unlocked_script
+                {
+                    play.last_unlocked_script = play.out.scene.script_name.clone();
+                    storage::unlock_chapter_for_script(
+                        &mut self.unlocked_chapters,
+                        &play.out.scene.script_name,
+                    );
+                }
             }
             if play.toast.as_ref().is_some_and(|(_, until)| now >= *until) {
                 play.toast = None;
             }
         }
 
-        let (title, pause_open, is_demo) = {
+        let (title, pause_open, backlog_open, is_demo) = {
             let play = self.play.as_ref().expect("play active");
             let t = if play.out.scene.script_name.is_empty() {
                 play.title_prefix.clone()
             } else {
                 format!("{} [{}]", play.title_prefix, play.out.scene.script_name)
             };
-            (t, play.pause_open, play.is_demo)
+            (t, play.pause_open, play.backlog_open, play.is_demo)
         };
         self.update_window_title(&title);
 
-        let pause_gui = if pause_open {
+        let overlay_gui = if pause_open {
             let (Some(window), Some(gui)) = (self.window.clone(), self.gui.as_mut()) else {
                 return;
             };
@@ -1036,6 +1210,17 @@ impl App {
                 status_message: self.status_message.as_deref(),
             };
             Some(gui.run_pause(&window, &model))
+        } else if backlog_open {
+            let (Some(window), Some(gui), Some(play)) =
+                (self.window.clone(), self.gui.as_mut(), self.play.as_ref())
+            else {
+                return;
+            };
+            let model = BacklogModel {
+                config: &self.config,
+                entries: &play.backlog,
+            };
+            Some(gui.run_backlog(&window, &model))
         } else {
             None
         };
@@ -1060,10 +1245,7 @@ impl App {
             show_hint: play.show_hint,
             playing_movie,
             hide_ui: play.hide_ui,
-            backlog: play.backlog_open.then_some(BacklogView {
-                entries: &play.backlog,
-                scroll: play.backlog_scroll,
-            }),
+            backlog: None,
         };
 
         let Some(renderer) = self.renderer.as_mut() else {
@@ -1083,7 +1265,7 @@ impl App {
         }
 
         let mut actions = Vec::new();
-        let status = if let Some((output, gui_actions)) = pause_gui {
+        let status = if let Some((output, gui_actions)) = overlay_gui {
             actions = gui_actions;
             let ppp = output.pixels_per_point;
             let gui = self.gui.as_mut().expect("gui ready");
@@ -1151,36 +1333,52 @@ impl PlaySession {
         self.out.status == RunStatus::WaitingForChoice && !self.out.scene.choices.is_empty()
     }
 
-    fn scroll_backlog(&mut self, delta: isize) {
-        if delta > 0 {
-            let max = self.backlog.len().saturating_sub(1);
-            self.backlog_scroll = (self.backlog_scroll + delta as usize).min(max);
-        } else if delta < 0 {
-            let step = (-delta) as usize;
-            self.backlog_scroll = self.backlog_scroll.saturating_sub(step);
-        }
-    }
-
-    fn record_backlog(&mut self) {
+    fn record_backlog(&mut self, ui_lang: Language) {
         let scene = &self.out.scene;
         let Some(d) = scene.dialogue.as_ref() else {
             return;
         };
-        if d.text.trim().is_empty() {
+        let text = sanitize_hunex_text(&d.text);
+        if text.trim().is_empty() {
             return;
         }
+        let secondary_text = d
+            .secondary_text
+            .as_deref()
+            .map(sanitize_hunex_text)
+            .filter(|t| !t.trim().is_empty());
         let key = (scene.script_name.clone(), scene.pc);
-        let entry = BacklogEntry {
-            speaker: d.speaker.clone(),
-            text: d.text.clone(),
-            language: d.language,
-        };
         if self.last_logged_key.as_ref() == Some(&key) {
             if let Some(last) = self.backlog.last_mut() {
-                *last = entry;
+                last.chapter_label = storage::chapter_label_for_script(&scene.script_name, ui_lang);
+                last.speaker = d.speaker.clone();
+                last.text = text;
+                last.language = d.language;
+                last.secondary_text = secondary_text;
+                last.secondary_language = d.secondary_language;
+                if last.voice_id.is_none() {
+                    last.voice_id = d.voice_id.as_ref().map(|v| v.as_str().to_owned());
+                }
             }
             return;
         }
+        let snapshot = self
+            .engine
+            .save_state()
+            .ok()
+            .and_then(|b| String::from_utf8(b).ok());
+        let entry = BacklogRecord {
+            script_name: scene.script_name.clone(),
+            chapter_label: storage::chapter_label_for_script(&scene.script_name, ui_lang),
+            pc: scene.pc,
+            speaker: d.speaker.clone(),
+            text,
+            language: d.language,
+            secondary_text,
+            secondary_language: d.secondary_language,
+            voice_id: d.voice_id.as_ref().map(|v| v.as_str().to_owned()),
+            snapshot,
+        };
         self.last_logged_key = Some(key);
         self.backlog.push(entry);
         if self.backlog.len() > MAX_BACKLOG {
@@ -1209,7 +1407,7 @@ impl PlaySession {
                     tracing::debug!(status = ?out.status, pc = out.scene.pc, "engine status");
                 }
                 self.out = out;
-                self.record_backlog();
+                self.record_backlog(lang);
             }
             Err(err) => {
                 error!(%err, "engine step failed; halting script (F9 to quick-load)");
@@ -1333,6 +1531,21 @@ impl ApplicationHandler for App {
                     }
                     return;
                 }
+                let is_backlog_toggle = self.play.as_ref().is_some_and(|p| p.backlog_open)
+                    && key_to_binding(&key_ev.logical_key)
+                        .and_then(|n| self.config.keybindings.action_for(&n))
+                        == Some(BindableAction::Backlog);
+                if is_backlog_toggle {
+                    if key_ev.state == ElementState::Pressed && !key_ev.repeat {
+                        if let Some(gui) = self.gui.as_mut() {
+                            gui.push_nav_key(NavKey::Back);
+                        }
+                        if let Some(w) = &self.window {
+                            w.request_redraw();
+                        }
+                    }
+                    return;
+                }
                 if let Some((nav_key, allow_repeat)) = gui_nav_key(&key_ev.logical_key) {
                     if key_ev.state == ElementState::Pressed && (allow_repeat || !key_ev.repeat) {
                         if let Some(gui) = self.gui.as_mut() {
@@ -1447,7 +1660,8 @@ fn gui_nav_key(key: &Key) -> Option<(NavKey, bool)> {
         Key::Named(NamedKey::ArrowDown) => Some((NavKey::Down, true)),
         Key::Named(NamedKey::ArrowLeft) => Some((NavKey::Left, true)),
         Key::Named(NamedKey::ArrowRight) => Some((NavKey::Right, true)),
-        Key::Named(NamedKey::Enter | NamedKey::Space) => Some((NavKey::Confirm, false)),
+        Key::Named(NamedKey::Enter) => Some((NavKey::Confirm, false)),
+        Key::Named(NamedKey::Space) => Some((NavKey::Space, false)),
         Key::Named(NamedKey::Escape) => Some((NavKey::Back, false)),
         Key::Character(s) => match s.as_str() {
             "w" | "W" => Some((NavKey::Up, true)),

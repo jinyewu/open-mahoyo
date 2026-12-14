@@ -79,7 +79,10 @@ pub const DIALOGUE_BOX: Rect = Rect::new(150.0, 772.0, 1620.0, 268.0);
 /// Text area inside the box; the right margin leaves room for hanging punctuation.
 pub const TEXT_RECT: Rect = Rect::new(240.0, 828.0, 1440.0, 196.0);
 const TEXT_SIZES: [f32; 3] = [38.0, 34.0, 30.0];
+const BILINGUAL_SIZES: [(f32, f32); 3] = [(33.0, 26.0), (29.0, 23.0), (25.0, 20.0)];
 const LINE_SPACING: f32 = 1.6;
+const BILINGUAL_LINE_SPACING: f32 = 1.42;
+const BILINGUAL_GAP: f32 = 14.0;
 const NAME_PX: f32 = 30.0;
 const CHOICE_PX: f32 = 34.0;
 const HINT_PX: f32 = 22.0;
@@ -89,6 +92,7 @@ const NAVY_BOTTOM: Rgba8 = Rgba8::new(6, 8, 14, 226);
 const GOLD: Rgba8 = Rgba8::new(210, 214, 224, 255);
 const SILVER: Rgba8 = Rgba8::new(178, 184, 198, 255);
 const TEXT: Rgba8 = Rgba8::new(242, 244, 248, 255);
+const SECONDARY_TEXT: Rgba8 = Rgba8::new(178, 184, 198, 235);
 const NAME: Rgba8 = Rgba8::new(240, 242, 248, 255);
 const SHADOW: Rgba8 = Rgba8::new(0, 0, 0, 150);
 const DISABLED: Rgba8 = Rgba8::new(124, 128, 140, 255);
@@ -200,14 +204,34 @@ impl DialogueRenderer {
             ui.playing_movie || ui.hide_ui || ui.backlog.is_some() || full_choice_screen;
         let suppress_choices = ui.playing_movie || ui.hide_ui || ui.backlog.is_some();
         let cleaned = ui.dialogue.map(|d| sanitize_hunex_text(&d.text));
+        let cleaned_sec = ui.dialogue.and_then(|d| {
+            let lang = d.secondary_language.filter(|&l| l != d.language)?;
+            let raw = d.secondary_text.as_deref()?;
+            let s = sanitize_hunex_text(raw);
+            (!s.trim().is_empty()).then_some((lang, s))
+        });
         let total_chars = cleaned.as_ref().map(|s| s.chars().count()).unwrap_or(0);
         let visible = ui
             .dialogue
             .map(|d| visible_chars(total_chars, d.reveal_progress))
             .unwrap_or(0);
+        let sec_total = cleaned_sec
+            .as_ref()
+            .map(|(_, s)| s.chars().count())
+            .unwrap_or(0);
+        let visible_sec = ui
+            .dialogue
+            .map(|d| visible_chars(sec_total, d.reveal_progress))
+            .unwrap_or(0);
         let chrome_key = hash_of(|h| {
             if !suppress_dialogue && let Some(d) = ui.dialogue {
-                (&d.speaker, cleaned.as_deref(), d.language).hash(h);
+                (
+                    &d.speaker,
+                    cleaned.as_deref(),
+                    d.language,
+                    cleaned_sec.as_ref().map(|(l, s)| (*l, s.as_str())),
+                )
+                    .hash(h);
             }
             if !suppress_choices {
                 for c in ui.choices {
@@ -238,6 +262,7 @@ impl DialogueRenderer {
             (
                 chrome_key,
                 if suppress_dialogue { 0 } else { visible },
+                if suppress_dialogue { 0 } else { visible_sec },
                 ui.dialogue.map(|d| d.page_break),
                 suppress_dialogue,
             )
@@ -253,8 +278,21 @@ impl DialogueRenderer {
         }
         self.canvas.copy_from(&self.chrome);
         if !suppress_dialogue && let (Some(d), Some(text)) = (ui.dialogue, cleaned.as_deref()) {
-            draw_dialogue_text(&mut self.fonts, &mut self.canvas, d.language, text, visible);
-            if visible >= total_chars && ui.choices.is_empty() {
+            if let Some((sec_lang, sec_text)) = cleaned_sec.as_ref() {
+                draw_bilingual_dialogue_text(
+                    &mut self.fonts,
+                    &mut self.canvas,
+                    d.language,
+                    text,
+                    visible,
+                    *sec_lang,
+                    sec_text,
+                    visible_sec,
+                );
+            } else {
+                draw_dialogue_text(&mut self.fonts, &mut self.canvas, d.language, text, visible);
+            }
+            if visible >= total_chars && visible_sec >= sec_total && ui.choices.is_empty() {
                 draw_continue_marker(&mut self.canvas, d.page_break);
             }
         }
@@ -335,6 +373,97 @@ fn draw_dialogue_text(
             baseline,
             px,
             TEXT,
+            true,
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_bilingual_dialogue_text(
+    fonts: &mut FontStack,
+    canvas: &mut Canvas,
+    primary_lang: Language,
+    primary_text: &str,
+    primary_visible: usize,
+    secondary_lang: Language,
+    secondary_text: &str,
+    secondary_visible: usize,
+) {
+    let p_chars: Vec<char> = primary_text.chars().collect();
+    let s_chars: Vec<char> = secondary_text.chars().collect();
+    let top_y = TEXT_RECT.y - 8.0;
+    let max_bottom = DIALOGUE_BOX.y + DIALOGUE_BOX.h - 14.0;
+    let avail_h = max_bottom - top_y;
+
+    let mut chosen = (BILINGUAL_SIZES[0], Vec::new(), Vec::new());
+    for &(p_px, s_px) in &BILINGUAL_SIZES {
+        let p_lines = wrap_lines(&p_chars, TEXT_RECT.w, |c| {
+            fonts.advance(primary_lang, c, p_px)
+        });
+        let s_lines = wrap_lines(&s_chars, TEXT_RECT.w, |c| {
+            fonts.advance(secondary_lang, c, s_px)
+        });
+        let p_h = if p_lines.is_empty() {
+            0.0
+        } else {
+            p_px + (p_lines.len() - 1) as f32 * p_px * BILINGUAL_LINE_SPACING
+        };
+        let s_h = if s_lines.is_empty() {
+            0.0
+        } else {
+            s_px + (s_lines.len() - 1) as f32 * s_px * BILINGUAL_LINE_SPACING
+        };
+        let fits = p_h + BILINGUAL_GAP + s_h <= avail_h;
+        chosen = ((p_px, s_px), p_lines, s_lines);
+        if fits {
+            break;
+        }
+    }
+
+    let ((p_px, s_px), p_lines, s_lines) = chosen;
+    let p_ascent = fonts.line_metrics(primary_lang, p_px).ascent;
+    let p_step = p_px * BILINGUAL_LINE_SPACING;
+    for (n, line) in p_lines.iter().enumerate() {
+        let baseline = top_y + p_ascent + n as f32 * p_step;
+        if baseline > max_bottom || line.start >= primary_visible {
+            break;
+        }
+        let end = line.end.min(primary_visible);
+        draw_text(
+            fonts,
+            canvas,
+            primary_lang,
+            p_chars[line.start..end].iter().copied(),
+            TEXT_RECT.x,
+            baseline,
+            p_px,
+            TEXT,
+            true,
+        );
+    }
+
+    let sec_top = if p_lines.is_empty() {
+        top_y
+    } else {
+        top_y + p_px + (p_lines.len() - 1) as f32 * p_step + BILINGUAL_GAP
+    };
+    let s_ascent = fonts.line_metrics(secondary_lang, s_px).ascent;
+    let s_step = s_px * BILINGUAL_LINE_SPACING;
+    for (n, line) in s_lines.iter().enumerate() {
+        let baseline = sec_top + s_ascent + n as f32 * s_step;
+        if baseline > max_bottom || line.start >= secondary_visible {
+            break;
+        }
+        let end = line.end.min(secondary_visible);
+        draw_text(
+            fonts,
+            canvas,
+            secondary_lang,
+            s_chars[line.start..end].iter().copied(),
+            TEXT_RECT.x,
+            baseline,
+            s_px,
+            SECONDARY_TEXT,
             true,
         );
     }
@@ -798,6 +927,8 @@ mod tests {
             speaker: Some("蒼崎青子".into()),
             text: text.into(),
             language: Language::ZhHans,
+            secondary_text: None,
+            secondary_language: None,
             page_break: true,
             voice_id: None,
             reveal_progress: progress,
@@ -1061,6 +1192,8 @@ mod tests {
             speaker: Some("蒼崎青子".into()),
             text: "「今夜は星が綺麗ね。」と、彼女は坂の上の洋館を見上げながら呟いた。三咲町に降る雪は、まだ止む気配がない。".into(),
             language: Language::Ja,
+            secondary_text: None,
+            secondary_language: None,
             page_break: true,
             voice_id: None,
             reveal_progress: 1.0,

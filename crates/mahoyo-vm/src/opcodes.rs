@@ -160,6 +160,8 @@ impl MahoyoRuntime {
             speaker: None,
             text: String::new(),
             language: s.language,
+            secondary_text: None,
+            secondary_language: None,
             page_break: mode != 0,
             voice_id: s.pending_voice.clone(),
             reveal_progress: 0.,

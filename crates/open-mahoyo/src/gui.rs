@@ -2,11 +2,12 @@
 //!
 //! Plain, understated dark UI: full-bleed local title artwork with a clean text menu on the
 //! left, an optional right-side docked sheet for saves/chapters/settings, a tight auto-sized
-//! `Esc` pause menu in-game, and full keyboard navigation + customizable keybindings.
+//! `Esc` pause menu, an interactive backlog modal (voice replay + exact jump), full keyboard
+//! navigation, and customizable keybindings.
 
 use crate::state::{
-    AppConfig, BindableAction, GameDirStatus, GuiAction, KeyBindings, LauncherModel,
-    NUM_SAVE_SLOTS, PauseModel, SaveSlotInfo,
+    AppConfig, BacklogModel, BacklogRecord, BindableAction, GameDirStatus, GuiAction, KeyBindings,
+    LauncherModel, NUM_SAVE_SLOTS, PauseModel, SaveSlotInfo,
 };
 use egui::epaint::{Mesh, Vertex};
 use egui::{
@@ -28,6 +29,7 @@ const VERSION: &str = env!("CARGO_PKG_VERSION");
 // Plain neutral dark palette (all valid non-additive RGBA; no glaring borders or gimmicks).
 const SURFACE: Color32 = Color32::from_rgb(20, 21, 26);
 const CARD: Color32 = Color32::from_rgb(27, 29, 35);
+const ROW_FOCUS: Color32 = Color32::from_rgb(28, 31, 39);
 const HOVER: Color32 = Color32::from_rgb(38, 41, 50);
 const ACTIVE: Color32 = Color32::from_rgb(48, 52, 64);
 const BORDER: Color32 = Color32::from_rgb(46, 48, 56);
@@ -49,8 +51,16 @@ const LANGUAGES: [(Language, &str); 4] = [
     (Language::En, "EN"),
 ];
 
+const SECONDARY_CHOICES: [Option<Language>; 5] = [
+    None,
+    Some(Language::ZhHans),
+    Some(Language::ZhHant),
+    Some(Language::Ja),
+    Some(Language::En),
+];
+
 const VOLUME_STEP: f32 = 0.05;
-const SETTINGS_CORE_ROWS: usize = 5;
+const SETTINGS_CORE_ROWS: usize = 6;
 
 /// Semantic keyboard navigation input routed to the active GUI view.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -60,6 +70,7 @@ pub enum NavKey {
     Left,
     Right,
     Confirm,
+    Space,
     Back,
 }
 
@@ -92,6 +103,7 @@ pub(crate) struct GuiNav {
     slot_cursor: usize,
     settings_cursor: usize,
     keybind_cursor: usize,
+    backlog_cursor: usize,
     capturing: Option<BindableAction>,
     pending_keys: Vec<NavKey>,
     scroll_to_cursor: bool,
@@ -178,6 +190,13 @@ impl GuiLayer {
         self.nav.pending_keys.clear();
     }
 
+    pub fn open_backlog(&mut self, entry_count: usize) {
+        self.nav.backlog_cursor = entry_count.saturating_sub(1);
+        self.nav.scroll_to_cursor = true;
+        self.nav.capturing = None;
+        self.nav.pending_keys.clear();
+    }
+
     pub fn push_nav_key(&mut self, key: NavKey) {
         self.nav.pending_keys.push(key);
     }
@@ -201,15 +220,25 @@ impl GuiLayer {
     ) -> (egui::FullOutput, Vec<GuiAction>) {
         self.set_language(model.config.language);
         let raw = self.winit_state.take_egui_input(window);
-        let mut actions = Vec::new();
+        let mut nav_actions = Vec::new();
+        let mut click_actions = Vec::new();
         let tab = &mut self.launcher_tab;
         let nav = &mut self.nav;
         let logo = self.logo_tex.as_ref();
         let output = self.ctx.run(raw, |ctx| {
-            actions.clear();
-            draw_launcher_with_logo(ctx, model, tab, nav, logo, &mut actions);
+            click_actions.clear();
+            draw_launcher_with_logo(
+                ctx,
+                model,
+                tab,
+                nav,
+                logo,
+                &mut nav_actions,
+                &mut click_actions,
+            );
         });
-        (self.finish(window, output), actions)
+        nav_actions.extend(click_actions);
+        (self.finish(window, output), nav_actions)
     }
 
     pub fn run_pause(
@@ -219,14 +248,34 @@ impl GuiLayer {
     ) -> (egui::FullOutput, Vec<GuiAction>) {
         self.set_language(model.config.language);
         let raw = self.winit_state.take_egui_input(window);
-        let mut actions = Vec::new();
+        let mut nav_actions = Vec::new();
+        let mut click_actions = Vec::new();
         let tab = &mut self.pause_tab;
         let nav = &mut self.nav;
         let output = self.ctx.run(raw, |ctx| {
-            actions.clear();
-            draw_pause_ui(ctx, model, tab, nav, &mut actions);
+            click_actions.clear();
+            draw_pause_ui(ctx, model, tab, nav, &mut nav_actions, &mut click_actions);
         });
-        (self.finish(window, output), actions)
+        nav_actions.extend(click_actions);
+        (self.finish(window, output), nav_actions)
+    }
+
+    pub fn run_backlog(
+        &mut self,
+        window: &Window,
+        model: &BacklogModel<'_>,
+    ) -> (egui::FullOutput, Vec<GuiAction>) {
+        self.set_language(model.config.language);
+        let raw = self.winit_state.take_egui_input(window);
+        let mut nav_actions = Vec::new();
+        let mut click_actions = Vec::new();
+        let nav = &mut self.nav;
+        let output = self.ctx.run(raw, |ctx| {
+            click_actions.clear();
+            draw_backlog_ui(ctx, model, nav, &mut nav_actions, &mut click_actions);
+        });
+        nav_actions.extend(click_actions);
+        (self.finish(window, output), nav_actions)
     }
 
     fn finish(&mut self, window: &Window, mut output: egui::FullOutput) -> egui::FullOutput {
@@ -296,7 +345,9 @@ pub(crate) fn draw_launcher_ui(
     nav: &mut GuiNav,
     actions: &mut Vec<GuiAction>,
 ) {
-    draw_launcher_with_logo(ctx, model, tab, nav, None, actions);
+    let mut clicks = Vec::new();
+    draw_launcher_with_logo(ctx, model, tab, nav, None, actions, &mut clicks);
+    actions.extend(clicks);
 }
 
 // =============================================================================================
@@ -336,7 +387,7 @@ fn move_slot_cursor(cursor: &mut usize, key: NavKey) {
         NavKey::Up => ((row + rows - 1) % rows) * 2 + col,
         NavKey::Down => ((row + 1) % rows) * 2 + col,
         NavKey::Left | NavKey::Right => row * 2 + (1 - col),
-        NavKey::Confirm | NavKey::Back => cur,
+        NavKey::Confirm | NavKey::Space | NavKey::Back => cur,
     }
     .min(NUM_SAVE_SLOTS - 1);
 }
@@ -350,6 +401,25 @@ fn step_language(current: Language, delta: isize) -> Language {
     LANGUAGES[next].0
 }
 
+fn step_secondary_language(current: Option<Language>, delta: isize) -> Option<Language> {
+    let idx = SECONDARY_CHOICES
+        .iter()
+        .position(|&l| l == current)
+        .unwrap_or(0);
+    let next = (idx as isize + delta).rem_euclid(SECONDARY_CHOICES.len() as isize) as usize;
+    SECONDARY_CHOICES[next]
+}
+
+fn secondary_label(s: &Strings, lang: Option<Language>) -> &'static str {
+    match lang {
+        None => s.bilingual_off,
+        Some(l) => LANGUAGES
+            .iter()
+            .find(|(code, _)| *code == l)
+            .map_or("", |(_, lbl)| *lbl),
+    }
+}
+
 fn apply_settings_nav_key(
     row: usize,
     key: NavKey,
@@ -360,14 +430,27 @@ fn apply_settings_nav_key(
 ) {
     let kb_start = SETTINGS_CORE_ROWS;
     let kb_end = kb_start + BindableAction::ALL.len();
+    let is_confirm = matches!(key, NavKey::Confirm | NavKey::Space);
     match (row, key) {
         (0, NavKey::Left) => {
             actions.push(GuiAction::SetLanguage(step_language(config.language, -1)));
         }
-        (0, NavKey::Right | NavKey::Confirm) => {
+        (0, NavKey::Right) | (0, NavKey::Confirm | NavKey::Space) => {
             actions.push(GuiAction::SetLanguage(step_language(config.language, 1)));
         }
-        (1, NavKey::Left | NavKey::Right) => {
+        (1, NavKey::Left) => {
+            actions.push(GuiAction::SetSecondaryLanguage(step_secondary_language(
+                config.secondary_language,
+                -1,
+            )));
+        }
+        (1, NavKey::Right) | (1, NavKey::Confirm | NavKey::Space) => {
+            actions.push(GuiAction::SetSecondaryLanguage(step_secondary_language(
+                config.secondary_language,
+                1,
+            )));
+        }
+        (2, NavKey::Left | NavKey::Right) => {
             let d = if key == NavKey::Right {
                 VOLUME_STEP
             } else {
@@ -380,7 +463,7 @@ fn apply_settings_nav_key(
                 voice: config.voice_volume,
             });
         }
-        (2, NavKey::Left | NavKey::Right) => {
+        (3, NavKey::Left | NavKey::Right) => {
             let d = if key == NavKey::Right {
                 VOLUME_STEP
             } else {
@@ -393,7 +476,7 @@ fn apply_settings_nav_key(
                 voice: config.voice_volume,
             });
         }
-        (3, NavKey::Left | NavKey::Right) => {
+        (4, NavKey::Left | NavKey::Right) => {
             let d = if key == NavKey::Right {
                 VOLUME_STEP
             } else {
@@ -406,13 +489,13 @@ fn apply_settings_nav_key(
                 voice: voice.clamp(0.0, 1.0),
             });
         }
-        (4, NavKey::Left | NavKey::Right | NavKey::Confirm) => {
+        (5, NavKey::Left | NavKey::Right | NavKey::Confirm | NavKey::Space) => {
             actions.push(GuiAction::SetFullscreen(!config.fullscreen));
         }
-        (r, NavKey::Confirm) if include_keybindings && (kb_start..kb_end).contains(&r) => {
+        (r, _) if is_confirm && include_keybindings && (kb_start..kb_end).contains(&r) => {
             *capturing = Some(BindableAction::ALL[r - kb_start]);
         }
-        (r, NavKey::Confirm) if include_keybindings && r == kb_end => {
+        (r, _) if is_confirm && include_keybindings && r == kb_end => {
             actions.push(GuiAction::ResetKeyBindings);
         }
         _ => {}
@@ -433,12 +516,14 @@ enum LauncherEntry {
     Quit,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_launcher_with_logo(
     ctx: &Context,
     model: &LauncherModel<'_>,
     tab: &mut LauncherTab,
     nav: &mut GuiNav,
     logo_tex: Option<&TextureHandle>,
+    nav_actions: &mut Vec<GuiAction>,
     actions: &mut Vec<GuiAction>,
 ) {
     let s = strings(model.config.language);
@@ -461,6 +546,12 @@ fn draw_launcher_with_logo(
         nav.launcher_cursor = enabled_flags.iter().position(|&e| e).unwrap_or(0);
     }
 
+    let chapter_enabled: Vec<bool> = model
+        .chapters
+        .iter()
+        .map(|ch| valid && model.unlocked_chapters.contains(ch.script))
+        .collect();
+
     // Consume queued keyboard navigation before painting this frame.
     let pending = std::mem::take(&mut nav.pending_keys);
     for key in pending {
@@ -469,18 +560,21 @@ fn draw_launcher_with_logo(
             match key {
                 NavKey::Up => step_enabled(&mut nav.launcher_cursor, &enabled_flags, -1),
                 NavKey::Down => step_enabled(&mut nav.launcher_cursor, &enabled_flags, 1),
-                NavKey::Confirm => {
+                NavKey::Confirm | NavKey::Space => {
                     if let Some(&(entry, true)) = entries.get(nav.launcher_cursor) {
                         match entry {
-                            LauncherEntry::Continue => actions.push(GuiAction::ContinueAutoSave),
-                            LauncherEntry::NewGame => actions.push(GuiAction::StartNewGame),
+                            LauncherEntry::Continue => {
+                                nav_actions.push(GuiAction::ContinueAutoSave)
+                            }
+                            LauncherEntry::NewGame => nav_actions.push(GuiAction::StartNewGame),
                             LauncherEntry::Saves => {
                                 *tab = LauncherTab::Saves;
                                 nav.slot_cursor = 0;
                             }
                             LauncherEntry::Chapters => {
                                 *tab = LauncherTab::Chapters;
-                                nav.chapter_cursor = 0;
+                                nav.chapter_cursor =
+                                    chapter_enabled.iter().position(|&e| e).unwrap_or(0);
                                 nav.scroll_to_cursor = true;
                             }
                             LauncherEntry::Settings => {
@@ -488,7 +582,7 @@ fn draw_launcher_with_logo(
                                 nav.settings_cursor = 0;
                                 nav.scroll_to_cursor = true;
                             }
-                            LauncherEntry::Quit => actions.push(GuiAction::Quit),
+                            LauncherEntry::Quit => nav_actions.push(GuiAction::Quit),
                         }
                     }
                 }
@@ -508,20 +602,21 @@ fn draw_launcher_with_logo(
             }
             match panel_tab {
                 LauncherTab::Chapters => {
-                    let count = model.chapters.len();
-                    if count > 0 {
+                    if chapter_enabled.iter().any(|&e| e) {
                         match key {
                             NavKey::Up => {
-                                step_wrap(&mut nav.chapter_cursor, count, -1);
+                                step_enabled(&mut nav.chapter_cursor, &chapter_enabled, -1);
                                 nav.scroll_to_cursor = true;
                             }
                             NavKey::Down => {
-                                step_wrap(&mut nav.chapter_cursor, count, 1);
+                                step_enabled(&mut nav.chapter_cursor, &chapter_enabled, 1);
                                 nav.scroll_to_cursor = true;
                             }
-                            NavKey::Confirm if valid => {
-                                if let Some(ch) = model.chapters.get(nav.chapter_cursor) {
-                                    actions.push(GuiAction::StartChapter(ch.script.to_owned()));
+                            NavKey::Confirm | NavKey::Space => {
+                                if chapter_enabled.get(nav.chapter_cursor) == Some(&true)
+                                    && let Some(ch) = model.chapters.get(nav.chapter_cursor)
+                                {
+                                    nav_actions.push(GuiAction::StartChapter(ch.script.to_owned()));
                                 }
                             }
                             _ => {}
@@ -532,17 +627,17 @@ fn draw_launcher_with_logo(
                     NavKey::Up | NavKey::Down | NavKey::Left | NavKey::Right => {
                         move_slot_cursor(&mut nav.slot_cursor, key);
                     }
-                    NavKey::Confirm if valid => {
+                    NavKey::Confirm | NavKey::Space if valid => {
                         if model
                             .slots
                             .get(nav.slot_cursor)
                             .and_then(|o| o.as_ref())
                             .is_some()
                         {
-                            actions.push(GuiAction::LoadSlot(nav.slot_cursor + 1));
+                            nav_actions.push(GuiAction::LoadSlot(nav.slot_cursor + 1));
                         }
                     }
-                    NavKey::Back | NavKey::Confirm => {}
+                    NavKey::Back | NavKey::Confirm | NavKey::Space => {}
                 },
                 LauncherTab::Settings | LauncherTab::Play => {
                     let total_rows = SETTINGS_CORE_ROWS + BindableAction::ALL.len() + 1;
@@ -555,14 +650,14 @@ fn draw_launcher_with_logo(
                             step_wrap(&mut nav.settings_cursor, total_rows, 1);
                             nav.scroll_to_cursor = true;
                         }
-                        NavKey::Left | NavKey::Right | NavKey::Confirm => {
+                        NavKey::Left | NavKey::Right | NavKey::Confirm | NavKey::Space => {
                             apply_settings_nav_key(
                                 nav.settings_cursor,
                                 key,
                                 model.config,
                                 true,
                                 &mut nav.capturing,
-                                actions,
+                                nav_actions,
                             );
                         }
                         NavKey::Back => {}
@@ -573,7 +668,6 @@ fn draw_launcher_with_logo(
     }
 
     let bg = ctx.layer_painter(egui::LayerId::background());
-    // Gentle left dark gradient so plain white text stays readable over any background CG.
     paint_horizontal_scrim(
         &bg,
         Rect::from_min_max(
@@ -652,7 +746,8 @@ fn draw_launcher_with_logo(
                         }
                         LauncherEntry::Chapters => {
                             *tab = toggle_tab(*tab, LauncherTab::Chapters);
-                            nav.chapter_cursor = 0;
+                            nav.chapter_cursor =
+                                chapter_enabled.iter().position(|&e| e).unwrap_or(0);
                         }
                         LauncherEntry::Settings => {
                             *tab = toggle_tab(*tab, LauncherTab::Settings);
@@ -664,7 +759,6 @@ fn draw_launcher_with_logo(
             }
         });
 
-    // Full-height docked translucent right sheet (blends smoothly instead of a jarring black sticker).
     if show_panel {
         let panel_tab = if *tab == LauncherTab::Play {
             LauncherTab::Settings
@@ -678,7 +772,6 @@ fn draw_launcher_with_logo(
         }
         .min((screen.width() - 340.0).max(340.0));
 
-        // Gentle full-screen dim so the daylight artwork recedes calmly behind the sheet.
         bg.rect_filled(screen, CornerRadius::ZERO, Color32::from_black_alpha(64));
 
         egui::SidePanel::right("launcher_sheet")
@@ -696,7 +789,6 @@ fn draw_launcher_with_logo(
                     }),
             )
             .show(ctx, |ui| {
-                // Single subtle vertical left hairline on the sheet edge.
                 let r = ui.max_rect().expand2(vec2(28.0, 32.0));
                 ui.painter().line_segment(
                     [
@@ -739,6 +831,7 @@ fn draw_launcher_with_logo(
                                 ui.add_space(14.0);
                                 settings_rows(
                                     ui,
+                                    "launcher_bilingual",
                                     model.config,
                                     Some(&mut nav.settings_cursor),
                                     pointer_moved,
@@ -792,8 +885,9 @@ fn draw_launcher_with_logo(
                     }
                     LauncherTab::Chapters => {
                         let scroll_target = std::mem::take(&mut nav.scroll_to_cursor);
-                        if nav.chapter_cursor >= model.chapters.len() {
-                            nav.chapter_cursor = 0;
+                        if chapter_enabled.get(nav.chapter_cursor) != Some(&true) {
+                            nav.chapter_cursor =
+                                chapter_enabled.iter().position(|&e| e).unwrap_or(0);
                         }
                         egui::ScrollArea::vertical()
                             .id_salt("launcher_chapters")
@@ -805,21 +899,23 @@ fn draw_launcher_with_logo(
                                     ui.label(RichText::new(s.no_chapters).size(13.0).color(MUTED));
                                 } else {
                                     for (idx, ch) in model.chapters.iter().enumerate() {
-                                        let focused = idx == nav.chapter_cursor;
-                                        let resp = chapter_row(
-                                            ui,
-                                            ch.label(model.config.language),
-                                            ch.script,
-                                            focused,
-                                            valid,
-                                        );
+                                        let unlocked = model.unlocked_chapters.contains(ch.script);
+                                        let enabled = valid && unlocked;
+                                        let focused = enabled && idx == nav.chapter_cursor;
+                                        let (lbl, script_col) = if unlocked {
+                                            (ch.label(model.config.language), ch.script)
+                                        } else {
+                                            ("???", "")
+                                        };
+                                        let resp =
+                                            chapter_row(ui, lbl, script_col, focused, enabled);
                                         if focused && scroll_target {
                                             ui.scroll_to_rect(resp.rect.expand(12.0), None);
                                         }
-                                        if resp.hovered() && pointer_moved {
+                                        if enabled && resp.hovered() && pointer_moved {
                                             nav.chapter_cursor = idx;
                                         }
-                                        if resp.clicked() {
+                                        if enabled && resp.clicked() {
                                             nav.chapter_cursor = idx;
                                             actions.push(GuiAction::StartChapter(
                                                 ch.script.to_owned(),
@@ -852,7 +948,6 @@ fn draw_launcher_with_logo(
             });
     }
 
-    // Minimal footer (bottom-left only; bottom-right left clean).
     egui::Area::new(Id::new("launcher_footer"))
         .fixed_pos(pos2(screen.left() + 64.0, screen.bottom() - 36.0))
         .show(ctx, |ui| {
@@ -974,6 +1069,7 @@ pub(crate) fn draw_pause_ui(
     model: &PauseModel<'_>,
     tab: &mut PauseTab,
     nav: &mut GuiNav,
+    nav_actions: &mut Vec<GuiAction>,
     actions: &mut Vec<GuiAction>,
 ) {
     let s = strings(model.config.language);
@@ -1000,9 +1096,9 @@ pub(crate) fn draw_pause_ui(
             PauseTab::Menu => match key {
                 NavKey::Up => step_wrap(&mut nav.pause_cursor, entries.len(), -1),
                 NavKey::Down => step_wrap(&mut nav.pause_cursor, entries.len(), 1),
-                NavKey::Back => actions.push(GuiAction::ResumeGame),
-                NavKey::Confirm => match entries[nav.pause_cursor] {
-                    PauseEntry::Resume => actions.push(GuiAction::ResumeGame),
+                NavKey::Back => nav_actions.push(GuiAction::ResumeGame),
+                NavKey::Confirm | NavKey::Space => match entries[nav.pause_cursor] {
+                    PauseEntry::Resume => nav_actions.push(GuiAction::ResumeGame),
                     PauseEntry::Save => {
                         *tab = PauseTab::Save;
                         nav.slot_cursor = 0;
@@ -1019,8 +1115,8 @@ pub(crate) fn draw_pause_ui(
                         *tab = PauseTab::Keybindings;
                         nav.keybind_cursor = 0;
                     }
-                    PauseEntry::ReturnToLauncher => actions.push(GuiAction::ReturnToLauncher),
-                    PauseEntry::Quit => actions.push(GuiAction::Quit),
+                    PauseEntry::ReturnToLauncher => nav_actions.push(GuiAction::ReturnToLauncher),
+                    PauseEntry::Quit => nav_actions.push(GuiAction::Quit),
                 },
                 NavKey::Left | NavKey::Right => {}
             },
@@ -1028,14 +1124,14 @@ pub(crate) fn draw_pause_ui(
                 NavKey::Back => *tab = PauseTab::Menu,
                 NavKey::Up => step_wrap(&mut nav.settings_cursor, SETTINGS_CORE_ROWS, -1),
                 NavKey::Down => step_wrap(&mut nav.settings_cursor, SETTINGS_CORE_ROWS, 1),
-                NavKey::Left | NavKey::Right | NavKey::Confirm => {
+                NavKey::Left | NavKey::Right | NavKey::Confirm | NavKey::Space => {
                     apply_settings_nav_key(
                         nav.settings_cursor,
                         key,
                         model.config,
                         false,
                         &mut nav.capturing,
-                        actions,
+                        nav_actions,
                     );
                 }
             },
@@ -1045,11 +1141,11 @@ pub(crate) fn draw_pause_ui(
                     NavKey::Back => *tab = PauseTab::Menu,
                     NavKey::Up => step_wrap(&mut nav.keybind_cursor, total, -1),
                     NavKey::Down => step_wrap(&mut nav.keybind_cursor, total, 1),
-                    NavKey::Confirm => {
+                    NavKey::Confirm | NavKey::Space => {
                         if let Some(&action) = BindableAction::ALL.get(nav.keybind_cursor) {
                             nav.capturing = Some(action);
                         } else {
-                            actions.push(GuiAction::ResetKeyBindings);
+                            nav_actions.push(GuiAction::ResetKeyBindings);
                         }
                     }
                     NavKey::Left | NavKey::Right => {}
@@ -1060,24 +1156,23 @@ pub(crate) fn draw_pause_ui(
                 NavKey::Up | NavKey::Down | NavKey::Left | NavKey::Right => {
                     move_slot_cursor(&mut nav.slot_cursor, key);
                 }
-                NavKey::Confirm => {
+                NavKey::Confirm | NavKey::Space => {
                     let slot = nav.slot_cursor + 1;
                     if *tab == PauseTab::Save {
-                        actions.push(GuiAction::SaveSlot(slot));
+                        nav_actions.push(GuiAction::SaveSlot(slot));
                     } else if model
                         .slots
                         .get(nav.slot_cursor)
                         .and_then(|o| o.as_ref())
                         .is_some()
                     {
-                        actions.push(GuiAction::LoadSlot(slot));
+                        nav_actions.push(GuiAction::LoadSlot(slot));
                     }
                 }
             },
         }
     }
 
-    // Soft translucent scrim keeping the paused scene visible underneath.
     egui::Area::new(Id::new("pause_backdrop"))
         .order(Order::Background)
         .fixed_pos(screen.min)
@@ -1153,6 +1248,7 @@ pub(crate) fn draw_pause_ui(
                     }
                     settings_rows(
                         ui,
+                        "pause_bilingual",
                         model.config,
                         Some(&mut nav.settings_cursor),
                         pointer_moved,
@@ -1247,6 +1343,212 @@ pub(crate) fn draw_pause_ui(
                 }
             });
         });
+}
+
+// =============================================================================================
+// Interactive Backlog Modal (Voice replay + exact jump + bilingual display)
+// =============================================================================================
+
+pub(crate) fn draw_backlog_ui(
+    ctx: &Context,
+    model: &BacklogModel<'_>,
+    nav: &mut GuiNav,
+    nav_actions: &mut Vec<GuiAction>,
+    actions: &mut Vec<GuiAction>,
+) {
+    let s = strings(model.config.language);
+    let screen = ctx.screen_rect();
+    let pointer_moved = ctx.input(|i| i.pointer.delta().length_sq() > 0.0);
+    let count = model.entries.len();
+    if count > 0 && nav.backlog_cursor >= count {
+        nav.backlog_cursor = count - 1;
+    }
+
+    let pending = std::mem::take(&mut nav.pending_keys);
+    for key in pending {
+        match key {
+            NavKey::Back => nav_actions.push(GuiAction::CloseBacklog),
+            NavKey::Up if count > 0 => {
+                nav.backlog_cursor = nav.backlog_cursor.saturating_sub(1);
+                nav.scroll_to_cursor = true;
+            }
+            NavKey::Down if count > 0 => {
+                nav.backlog_cursor = (nav.backlog_cursor + 1).min(count - 1);
+                nav.scroll_to_cursor = true;
+            }
+            NavKey::Space
+                if count > 0
+                    && model
+                        .entries
+                        .get(nav.backlog_cursor)
+                        .and_then(|e| e.voice_id.as_ref())
+                        .is_some() =>
+            {
+                nav_actions.push(GuiAction::ReplayBacklogVoice(nav.backlog_cursor));
+            }
+            NavKey::Confirm
+                if count > 0
+                    && model
+                        .entries
+                        .get(nav.backlog_cursor)
+                        .and_then(|e| e.snapshot.as_ref())
+                        .is_some() =>
+            {
+                nav_actions.push(GuiAction::JumpToBacklog(nav.backlog_cursor));
+            }
+            _ => {}
+        }
+    }
+
+    egui::Area::new(Id::new("backlog_backdrop"))
+        .order(Order::Background)
+        .fixed_pos(screen.min)
+        .show(ctx, |ui| {
+            let (rect, resp) = ui.allocate_exact_size(screen.size(), Sense::click());
+            ui.painter()
+                .rect_filled(rect, CornerRadius::ZERO, Color32::from_black_alpha(148));
+            if resp.clicked() {
+                actions.push(GuiAction::CloseBacklog);
+            }
+        });
+
+    let modal_w = (screen.width() - 160.0).clamp(560.0, 820.0);
+    let modal_h = (screen.height() - 120.0).clamp(360.0, 580.0);
+    let scroll_target = std::mem::take(&mut nav.scroll_to_cursor);
+
+    egui::Area::new(Id::new("backlog_modal"))
+        .order(Order::Foreground)
+        .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+        .show(ctx, |ui| {
+            panel_frame().show(ui, |ui| {
+                ui.set_width(modal_w);
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(s.backlog_title)
+                            .size(16.0)
+                            .color(TEXT)
+                            .strong(),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if icon_close(ui).clicked() {
+                            actions.push(GuiAction::CloseBacklog);
+                        }
+                    });
+                });
+                ui.add_space(10.0);
+                hairline(ui);
+                ui.add_space(10.0);
+
+                let list_h = (modal_h - 60.0).max(200.0);
+                if model.entries.is_empty() {
+                    ui.allocate_ui_with_layout(
+                        vec2(modal_w, list_h),
+                        Layout::centered_and_justified(egui::Direction::TopDown),
+                        |ui| {
+                            ui.label(RichText::new(s.backlog_empty).size(13.5).color(MUTED));
+                        },
+                    );
+                } else {
+                    egui::ScrollArea::vertical()
+                        .id_salt("backlog_scroll")
+                        .min_scrolled_height(list_h)
+                        .max_height(list_h)
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            for (idx, entry) in model.entries.iter().enumerate() {
+                                let focused = idx == nav.backlog_cursor;
+                                let resp = backlog_entry_row(ui, entry, focused, s, idx, actions);
+                                if focused && scroll_target {
+                                    ui.scroll_to_rect(resp.rect.expand(16.0), None);
+                                }
+                                if resp.hovered() && pointer_moved {
+                                    nav.backlog_cursor = idx;
+                                }
+                                if idx + 1 < model.entries.len() {
+                                    ui.add_space(4.0);
+                                    hairline(ui);
+                                    ui.add_space(4.0);
+                                }
+                            }
+                        });
+                }
+            });
+        });
+}
+
+fn backlog_entry_row(
+    ui: &mut Ui,
+    entry: &BacklogRecord,
+    focused: bool,
+    s: &Strings,
+    idx: usize,
+    actions: &mut Vec<GuiAction>,
+) -> Response {
+    let fill = if focused {
+        ROW_FOCUS
+    } else {
+        Color32::TRANSPARENT
+    };
+    let resp = Frame::NONE
+        .fill(fill)
+        .corner_radius(CornerRadius::same(6))
+        .inner_margin(Margin {
+            left: 12,
+            right: 10,
+            top: 8,
+            bottom: 8,
+        })
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                if let Some(speaker) = entry.speaker.as_deref().filter(|n| !n.trim().is_empty()) {
+                    ui.label(RichText::new(speaker).size(13.0).color(TEXT).strong());
+                    ui.add_space(6.0);
+                }
+                if !entry.chapter_label.is_empty() {
+                    ui.label(RichText::new(&entry.chapter_label).size(11.5).color(MUTED));
+                }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if entry.snapshot.is_some() && small_action_button(ui, s.backlog_jump).clicked()
+                    {
+                        actions.push(GuiAction::JumpToBacklog(idx));
+                    }
+                    if entry.voice_id.is_some()
+                        && small_action_button(ui, s.backlog_voice).clicked()
+                    {
+                        actions.push(GuiAction::ReplayBacklogVoice(idx));
+                    }
+                });
+            });
+            ui.add_space(4.0);
+            ui.add(Label::new(RichText::new(&entry.text).size(14.0).color(TEXT)).wrap());
+            if let Some(sec) = entry
+                .secondary_text
+                .as_deref()
+                .filter(|t| !t.trim().is_empty())
+                && entry.secondary_language != Some(entry.language)
+            {
+                ui.add_space(3.0);
+                ui.add(Label::new(RichText::new(sec).size(12.5).color(SUB)).wrap());
+            }
+        })
+        .response;
+    if focused {
+        let r = resp.rect;
+        let bar = Rect::from_center_size(pos2(r.left() + 2.0, r.center().y), vec2(2.0, 24.0));
+        ui.painter()
+            .rect_filled(bar, CornerRadius::same(1), Color32::WHITE);
+    }
+    resp
+}
+
+fn small_action_button(ui: &mut Ui, label: &str) -> Response {
+    let btn = egui::Button::new(RichText::new(label).size(11.5).color(SUB))
+        .fill(CARD)
+        .stroke(Stroke::new(1.0_f32, BORDER))
+        .corner_radius(CornerRadius::same(5))
+        .min_size(vec2(0.0, 22.0));
+    ui.add(btn).on_hover_cursor(CursorIcon::PointingHand)
 }
 
 fn subview_header(ui: &mut Ui, title: &str, back_label: &str, tab: &mut PauseTab) {
@@ -1495,13 +1797,15 @@ fn chapter_row(ui: &mut Ui, label: &str, script: &str, focused: bool, enabled: b
                 TEXT
             },
         );
-        p.text(
-            rect.right_center() - vec2(10.0, 0.0),
-            Align2::RIGHT_CENTER,
-            script,
-            FontId::monospace(11.5),
-            MUTED,
-        );
+        if !script.is_empty() {
+            p.text(
+                rect.right_center() - vec2(10.0, 0.0),
+                Align2::RIGHT_CENTER,
+                script,
+                FontId::monospace(11.5),
+                MUTED,
+            );
+        }
     }
     if enabled {
         resp.on_hover_cursor(CursorIcon::PointingHand)
@@ -1564,8 +1868,10 @@ fn dir_section(ui: &mut Ui, status: &GameDirStatus, s: &Strings, actions: &mut V
     });
 }
 
+#[allow(clippy::too_many_arguments)]
 fn settings_rows(
     ui: &mut Ui,
+    combo_id: &str,
     config: &AppConfig,
     mut cursor: Option<&mut usize>,
     pointer_moved: bool,
@@ -1573,7 +1879,7 @@ fn settings_rows(
     s: &Strings,
     actions: &mut Vec<GuiAction>,
 ) {
-    const LABEL_W: f32 = 56.0;
+    const LABEL_W: f32 = 64.0;
 
     let mut run_row = |ui: &mut Ui, row_idx: usize, body: &mut dyn FnMut(&mut Ui)| {
         let focused = cursor.as_deref() == Some(&row_idx);
@@ -1605,17 +1911,42 @@ fn settings_rows(
     });
     ui.add_space(4.0);
 
+    run_row(ui, 1, &mut |ui| {
+        ui.horizontal(|ui| {
+            left_label(ui, LABEL_W, 24.0, s.bilingual);
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let mut selected = config.secondary_language;
+                egui::ComboBox::from_id_salt(combo_id)
+                    .width(108.0)
+                    .selected_text(
+                        RichText::new(secondary_label(s, selected))
+                            .size(12.5)
+                            .color(TEXT),
+                    )
+                    .show_ui(ui, |ui| {
+                        for choice in SECONDARY_CHOICES {
+                            let lbl = secondary_label(s, choice);
+                            if ui.selectable_value(&mut selected, choice, lbl).changed() {
+                                actions.push(GuiAction::SetSecondaryLanguage(selected));
+                            }
+                        }
+                    });
+            });
+        });
+    });
+    ui.add_space(4.0);
+
     let mut bgm = config.bgm_volume;
     let mut se = config.se_volume;
     let mut voice = config.voice_volume;
     let mut changed = false;
-    run_row(ui, 1, &mut |ui| {
+    run_row(ui, 2, &mut |ui| {
         changed |= volume_row(ui, LABEL_W, s.bgm, &mut bgm);
     });
-    run_row(ui, 2, &mut |ui| {
+    run_row(ui, 3, &mut |ui| {
         changed |= volume_row(ui, LABEL_W, s.se, &mut se);
     });
-    run_row(ui, 3, &mut |ui| {
+    run_row(ui, 4, &mut |ui| {
         changed |= volume_row(ui, LABEL_W, s.voice, &mut voice);
     });
     if changed {
@@ -1623,7 +1954,7 @@ fn settings_rows(
     }
     ui.add_space(4.0);
 
-    run_row(ui, 4, &mut |ui| {
+    run_row(ui, 5, &mut |ui| {
         ui.horizontal(|ui| {
             left_label(ui, LABEL_W, 24.0, s.fullscreen);
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -1694,7 +2025,7 @@ fn keybindings_rows(
 
 fn focused_row_frame(ui: &mut Ui, focused: bool, body: &mut dyn FnMut(&mut Ui)) -> Response {
     let fill = if focused {
-        Color32::from_rgb(28, 31, 39)
+        ROW_FOCUS
     } else {
         Color32::TRANSPARENT
     };
@@ -2071,6 +2402,8 @@ struct Strings {
     archives: &'static str,
     scripts: &'static str,
     language: &'static str,
+    bilingual: &'static str,
+    bilingual_off: &'static str,
     bgm: &'static str,
     se: &'static str,
     voice: &'static str,
@@ -2084,8 +2417,13 @@ struct Strings {
     no_chapters: &'static str,
     reset_defaults: &'static str,
     press_key: &'static str,
+    backlog_title: &'static str,
+    backlog_empty: &'static str,
+    backlog_voice: &'static str,
+    backlog_jump: &'static str,
     kb_advance: &'static str,
     kb_language: &'static str,
+    kb_bilingual: &'static str,
     kb_backlog: &'static str,
     kb_hide_ui: &'static str,
     kb_hint: &'static str,
@@ -2100,6 +2438,7 @@ fn action_label(s: &Strings, action: BindableAction) -> &'static str {
     match action {
         BindableAction::Advance => s.kb_advance,
         BindableAction::CycleLanguage => s.kb_language,
+        BindableAction::ToggleBilingual => s.kb_bilingual,
         BindableAction::Backlog => s.kb_backlog,
         BindableAction::HideUi => s.kb_hide_ui,
         BindableAction::ToggleHint => s.kb_hint,
@@ -2136,6 +2475,8 @@ const fn strings(lang: Language) -> &'static Strings {
             archives: "资源包",
             scripts: "脚本",
             language: "语言",
+            bilingual: "双语字幕",
+            bilingual_off: "关闭",
             bgm: "音乐",
             se: "音效",
             voice: "语音",
@@ -2149,8 +2490,13 @@ const fn strings(lang: Language) -> &'static Strings {
             no_chapters: "请先配置有效的 Steam 游戏目录",
             reset_defaults: "恢复默认",
             press_key: "按键…",
+            backlog_title: "对话历史",
+            backlog_empty: "暂无对话记录",
+            backlog_voice: "▶ 语音",
+            backlog_jump: "跳转",
             kb_advance: "推进 / 确认",
             kb_language: "切换语言",
+            kb_bilingual: "双语字幕",
             kb_backlog: "对话历史",
             kb_hide_ui: "隐藏界面",
             kb_hint: "操作提示",
@@ -2183,6 +2529,8 @@ const fn strings(lang: Language) -> &'static Strings {
             archives: "資源包",
             scripts: "腳本",
             language: "語言",
+            bilingual: "雙語字幕",
+            bilingual_off: "關閉",
             bgm: "音樂",
             se: "音效",
             voice: "語音",
@@ -2196,8 +2544,13 @@ const fn strings(lang: Language) -> &'static Strings {
             no_chapters: "請先配置有效的 Steam 遊戲目錄",
             reset_defaults: "恢復預設",
             press_key: "按鍵…",
+            backlog_title: "對話歷史",
+            backlog_empty: "暫無對話紀錄",
+            backlog_voice: "▶ 語音",
+            backlog_jump: "跳轉",
             kb_advance: "推進 / 確認",
             kb_language: "切換語言",
+            kb_bilingual: "雙語字幕",
             kb_backlog: "對話歷史",
             kb_hide_ui: "隱藏介面",
             kb_hint: "操作提示",
@@ -2230,6 +2583,8 @@ const fn strings(lang: Language) -> &'static Strings {
             archives: "アーカイブ",
             scripts: "スクリプト",
             language: "言語",
+            bilingual: "二言語字幕",
+            bilingual_off: "オフ",
             bgm: "BGM",
             se: "SE",
             voice: "ボイス",
@@ -2243,8 +2598,13 @@ const fn strings(lang: Language) -> &'static Strings {
             no_chapters: "Steam フォルダを設定してください",
             reset_defaults: "初期設定",
             press_key: "入力…",
+            backlog_title: "バックログ",
+            backlog_empty: "履歴はありません",
+            backlog_voice: "▶ 再生",
+            backlog_jump: "移動",
             kb_advance: "送り / 決定",
             kb_language: "言語切替",
+            kb_bilingual: "二言語字幕",
             kb_backlog: "バックログ",
             kb_hide_ui: "UI 非表示",
             kb_hint: "操作ヒント",
@@ -2277,6 +2637,8 @@ const fn strings(lang: Language) -> &'static Strings {
             archives: "archives",
             scripts: "scripts",
             language: "Language",
+            bilingual: "Subtitles",
+            bilingual_off: "Off",
             bgm: "BGM",
             se: "SE",
             voice: "Voice",
@@ -2290,8 +2652,13 @@ const fn strings(lang: Language) -> &'static Strings {
             no_chapters: "Configure a valid Steam game folder first",
             reset_defaults: "Reset",
             press_key: "Press…",
+            backlog_title: "Backlog",
+            backlog_empty: "No dialogue history yet",
+            backlog_voice: "▶ Voice",
+            backlog_jump: "Jump",
             kb_advance: "Advance / Confirm",
             kb_language: "Cycle Language",
+            kb_bilingual: "Bilingual Sub",
             kb_backlog: "Backlog",
             kb_hide_ui: "Hide UI",
             kb_hint: "Shortcut Hint",
@@ -2308,6 +2675,7 @@ const fn strings(lang: Language) -> &'static Strings {
 mod tests {
     use super::*;
     use crate::state::ChapterEntry;
+    use std::collections::HashSet;
     use std::path::PathBuf;
 
     fn run_once(ctx: &Context, f: impl FnMut(&Context)) {
@@ -2329,6 +2697,7 @@ mod tests {
             ja: "第1章",
             en: "Chapter 1",
         }];
+        let unlocked: HashSet<String> = ["1_0.chs".to_owned()].into_iter().collect();
         let slots = vec![None; NUM_SAVE_SLOTS];
         let dir = GameDirStatus::Valid {
             path: PathBuf::from("/games/WITCH ON THE HOLY NIGHT"),
@@ -2347,6 +2716,7 @@ mod tests {
                 auto_save_hint: None,
                 slots: &slots,
                 chapters: &chapters,
+                unlocked_chapters: &unlocked,
                 status_message: None,
             };
             for t in [
@@ -2379,16 +2749,17 @@ mod tests {
                 let mut tab = t;
                 let mut nav = GuiNav::default();
                 let mut actions = Vec::new();
+                let mut clicks = Vec::new();
                 run_once(&ctx, |c| {
-                    draw_pause_ui(c, &pm, &mut tab, &mut nav, &mut actions)
+                    draw_pause_ui(c, &pm, &mut tab, &mut nav, &mut actions, &mut clicks)
                 });
-                assert!(actions.is_empty());
+                assert!(actions.is_empty() && clicks.is_empty());
             }
         }
     }
 
     #[test]
-    fn launcher_keyboard_navigation_opens_chapters_and_launches() {
+    fn launcher_chapters_skip_locked_entries() {
         let ctx = Context::default();
         apply_theme(&ctx);
         let chapters = vec![
@@ -2406,7 +2777,18 @@ mod tests {
                 ja: "第1章",
                 en: "Chapter 1",
             },
+            ChapterEntry {
+                script: "2_1.chs",
+                zh_hans: "第 2 章",
+                zh_hant: "第 2 章",
+                ja: "第2章",
+                en: "Chapter 2",
+            },
         ];
+        // Only chapters 0 and 1 are unlocked; chapter 2 is locked (???).
+        let unlocked: HashSet<String> = ["start_script.chs".to_owned(), "1_0.chs".to_owned()]
+            .into_iter()
+            .collect();
         let slots = vec![None; NUM_SAVE_SLOTS];
         let dir = GameDirStatus::Valid {
             path: PathBuf::from("/games/WITCH ON THE HOLY NIGHT"),
@@ -2421,35 +2803,85 @@ mod tests {
             auto_save_hint: None,
             slots: &slots,
             chapters: &chapters,
+            unlocked_chapters: &unlocked,
             status_message: None,
         };
         let mut tab = LauncherTab::Play;
         let mut nav = GuiNav::default();
         let mut actions = Vec::new();
 
-        // Down x3 (Continue -> NewGame -> Saves -> Chapters), then Confirm opens Chapters sheet.
         nav.pending_keys
             .extend([NavKey::Down, NavKey::Down, NavKey::Down, NavKey::Confirm]);
         run_once(&ctx, |c| {
             draw_launcher_ui(c, &lm, &mut tab, &mut nav, &mut actions)
         });
         assert_eq!(tab, LauncherTab::Chapters);
-        assert!(actions.is_empty());
 
-        // Down selects chapter 1, Confirm starts it.
-        nav.pending_keys.extend([NavKey::Down, NavKey::Confirm]);
+        // Down twice from 0 -> 1 -> wraps back to 0 (skips locked chapter 2!).
+        nav.pending_keys
+            .extend([NavKey::Down, NavKey::Down, NavKey::Confirm]);
         run_once(&ctx, |c| {
             draw_launcher_ui(c, &lm, &mut tab, &mut nav, &mut actions)
         });
-        assert_eq!(actions, vec![GuiAction::StartChapter("1_0.chs".into())]);
+        assert_eq!(
+            actions,
+            vec![GuiAction::StartChapter("start_script.chs".into())]
+        );
+    }
 
-        // Back closes the sheet.
-        actions.clear();
-        nav.pending_keys.push(NavKey::Back);
+    #[test]
+    fn backlog_keyboard_replays_voice_and_jumps() {
+        let ctx = Context::default();
+        apply_theme(&ctx);
+        let cfg = AppConfig::default();
+        let entries = vec![
+            BacklogRecord {
+                script_name: "1_0.chs".into(),
+                chapter_label: "第 1 章".into(),
+                pc: 10,
+                speaker: Some("苍崎青子".into()),
+                text: "第一句".into(),
+                language: Language::ZhHans,
+                secondary_text: Some("最初の一言".into()),
+                secondary_language: Some(Language::Ja),
+                voice_id: Some("a01_0001.hw".into()),
+                snapshot: Some("SNAP1".into()),
+            },
+            BacklogRecord {
+                script_name: "1_0.chs".into(),
+                chapter_label: "第 1 章".into(),
+                pc: 20,
+                speaker: None,
+                text: "第二句".into(),
+                language: Language::ZhHans,
+                secondary_text: None,
+                secondary_language: None,
+                voice_id: None,
+                snapshot: Some("SNAP2".into()),
+            },
+        ];
+        let bm = BacklogModel {
+            config: &cfg,
+            entries: &entries,
+        };
+        let mut nav = GuiNav {
+            backlog_cursor: 1,
+            ..GuiNav::default()
+        };
+        let mut actions = Vec::new();
+        let mut clicks = Vec::new();
+        nav.pending_keys
+            .extend([NavKey::Up, NavKey::Space, NavKey::Confirm]);
         run_once(&ctx, |c| {
-            draw_launcher_ui(c, &lm, &mut tab, &mut nav, &mut actions)
+            draw_backlog_ui(c, &bm, &mut nav, &mut actions, &mut clicks)
         });
-        assert_eq!(tab, LauncherTab::Play);
+        assert_eq!(
+            actions,
+            vec![
+                GuiAction::ReplayBacklogVoice(0),
+                GuiAction::JumpToBacklog(0)
+            ]
+        );
     }
 
     #[test]
@@ -2467,8 +2899,8 @@ mod tests {
         let mut tab = PauseTab::Menu;
         let mut nav = GuiNav::default();
         let mut actions = Vec::new();
+        let mut clicks = Vec::new();
 
-        // Resume(0) -> Save(1) -> Load(2) -> Settings(3) -> Keybindings(4)
         nav.pending_keys.extend([
             NavKey::Down,
             NavKey::Down,
@@ -2477,29 +2909,27 @@ mod tests {
             NavKey::Confirm,
         ]);
         run_once(&ctx, |c| {
-            draw_pause_ui(c, &pm, &mut tab, &mut nav, &mut actions)
+            draw_pause_ui(c, &pm, &mut tab, &mut nav, &mut actions, &mut clicks)
         });
         assert_eq!(tab, PauseTab::Keybindings);
 
-        // Confirm on row 0 starts keybind capture for Advance.
         nav.pending_keys.push(NavKey::Confirm);
         run_once(&ctx, |c| {
-            draw_pause_ui(c, &pm, &mut tab, &mut nav, &mut actions)
+            draw_pause_ui(c, &pm, &mut tab, &mut nav, &mut actions, &mut clicks)
         });
         assert_eq!(nav.capturing, Some(BindableAction::Advance));
 
-        // Back returns to PauseTab::Menu, then Back again emits ResumeGame.
         nav.capturing = None;
         nav.pending_keys.push(NavKey::Back);
         run_once(&ctx, |c| {
-            draw_pause_ui(c, &pm, &mut tab, &mut nav, &mut actions)
+            draw_pause_ui(c, &pm, &mut tab, &mut nav, &mut actions, &mut clicks)
         });
         assert_eq!(tab, PauseTab::Menu);
         assert!(actions.is_empty());
 
         nav.pending_keys.push(NavKey::Back);
         run_once(&ctx, |c| {
-            draw_pause_ui(c, &pm, &mut tab, &mut nav, &mut actions)
+            draw_pause_ui(c, &pm, &mut tab, &mut nav, &mut actions, &mut clicks)
         });
         assert_eq!(actions, vec![GuiAction::ResumeGame]);
     }

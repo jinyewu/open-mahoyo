@@ -10,6 +10,7 @@
 
 use serde::{Deserialize, Serialize};
 use std::fmt;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 use thiserror::Error;
@@ -137,11 +138,25 @@ pub enum AssetError {
     InvalidGameDir(String),
 }
 
+/// Byte-range location inside a host archive file for zero-copy streaming of large assets
+/// (such as multi-hundred-MiB MP4 movies inside `.hfa` archives).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AssetSlice {
+    pub path: PathBuf,
+    pub offset: u64,
+    pub len: u64,
+}
+
 /// Read-only asset provider shared by VM, renderer, and media layers.
 pub trait AssetSource: Send + Sync {
     fn read_bytes(&self, id: &AssetId) -> Result<Arc<[u8]>, AssetError>;
     fn load_image(&self, id: &AssetId) -> Result<RgbaImage, AssetError>;
     fn exists(&self, id: &AssetId) -> bool;
+
+    /// Optional raw file slice for zero-copy streaming without buffering the full asset in memory.
+    fn open_slice(&self, _id: &AssetId) -> Option<AssetSlice> {
+        None
+    }
 }
 
 /// Stable identifier for a visual layer on the 1920x1080 logical stage.

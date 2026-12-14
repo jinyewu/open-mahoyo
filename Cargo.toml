@@ -1,0 +1,55 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/orrery-core",
+    "crates/orrery-assets",
+    "crates/orrery-vm",
+    "crates/orrery-render",
+    "crates/orrery-media",
+    "crates/orrery-text",
+    "crates/orrery-app",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+rust-version = "1.98"
+
+[workspace.dependencies]
+orrery-core = { path = "crates/orrery-core" }
+orrery-assets = { path = "crates/orrery-assets" }
+orrery-vm = { path = "crates/orrery-vm" }
+orrery-render = { path = "crates/orrery-render" }
+orrery-media = { path = "crates/orrery-media" }
+orrery-text = { path = "crates/orrery-text" }
+
+# HuneX format crates (MIT, pinned revision verified on Steam Witch on the Holy Night)
+hunex-hfa = { git = "https://github.com/aaronbamblett/hunex-tools.git", rev = "628a05028b71b273345073f698cc5d77d53bf54c" }
+hunex-lenzu = { git = "https://github.com/aaronbamblett/hunex-tools.git", rev = "628a05028b71b273345073f698cc5d77d53bf54c" }
+hunex-chs = { git = "https://github.com/aaronbamblett/hunex-tools.git", rev = "628a05028b71b273345073f698cc5d77d53bf54c" }
+hunex-ctd = { git = "https://github.com/aaronbamblett/hunex-tools.git", rev = "628a05028b71b273345073f698cc5d77d53bf54c" }
+hunex-mzp = { git = "https://github.com/aaronbamblett/hunex-tools.git", rev = "628a05028b71b273345073f698cc5d77d53bf54c" }
+hunex-mzx = { git = "https://github.com/aaronbamblett/hunex-tools.git", rev = "628a05028b71b273345073f698cc5d77d53bf54c" }
+hunex-image = { git = "https://github.com/aaronbamblett/hunex-tools.git", rev = "628a05028b71b273345073f698cc5d77d53bf54c" }
+hunex-ccit = { git = "https://github.com/aaronbamblett/hunex-tools.git", rev = "628a05028b71b273345073f698cc5d77d53bf54c" }
+hunex-hw = { git = "https://github.com/aaronbamblett/hunex-tools.git", rev = "628a05028b71b273345073f698cc5d77d53bf54c" }
+hunex-cbg = { git = "https://github.com/aaronbamblett/hunex-tools.git", rev = "628a05028b71b273345073f698cc5d77d53bf54c" }
+
+# Core utilities
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+clap = { version = "4", features = ["derive"] }
+sha2 = "0.10"
+
+# Rendering, windowing, text, audio (Metal-first on macOS)
+winit = "0.30"
+wgpu = "24"
+pollster = "0.4"
+bytemuck = { version = "1", features = ["derive"] }
+fontdue = "0.9"
+cpal = "0.15"
+lewton = "0.10"

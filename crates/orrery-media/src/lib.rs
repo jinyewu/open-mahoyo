@@ -10,10 +10,10 @@ pub mod mixer;
 pub mod movie;
 
 pub use mixer::{Bus, ClipData, Mixer, Slot};
-pub use movie::{DEFAULT_MOVIE_TIMEOUT, MovieBridge, MovieState};
+pub use movie::{DEFAULT_MOVIE_TIMEOUT, MovieBridge, MovieState, VIDEO_HEIGHT, VIDEO_WIDTH};
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-use orrery_core::{AssetId, AssetSource, InputEvent, MediaCommand};
+use orrery_core::{AssetId, AssetSource, InputEvent, MediaCommand, RgbaImage};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
@@ -284,25 +284,31 @@ impl AudioPlayer {
     }
 }
 
+/// Dedicated mixer SE channel for embedded MP4 audio tracks (e.g. `logo.mp4`).
+const MOVIE_AUDIO_CHANNEL: u8 = 254;
+
 /// Audio + movie bridge facade used by the app.
 pub struct MediaPlayer {
     audio: AudioPlayer,
     movie: MovieBridge,
+    source: Arc<dyn AssetSource>,
 }
 
 impl MediaPlayer {
     pub fn new(source: Arc<dyn AssetSource>) -> Self {
         Self {
-            audio: AudioPlayer::new(source),
+            audio: AudioPlayer::new(Arc::clone(&source)),
             movie: MovieBridge::default(),
+            source,
         }
     }
 
     /// No audio device (tests, headless runs).
     pub fn disabled(source: Arc<dyn AssetSource>) -> Self {
         Self {
-            audio: AudioPlayer::disabled(source),
+            audio: AudioPlayer::disabled(Arc::clone(&source)),
             movie: MovieBridge::default(),
+            source,
         }
     }
 
@@ -323,12 +329,50 @@ impl MediaPlayer {
         &mut self.movie
     }
 
+    /// Returns the latest decoded RGBA movie frame when a new frame is ready for upload.
+    pub fn take_video_frame(&mut self) -> Option<RgbaImage> {
+        self.movie.take_video_frame()
+    }
+
+    pub fn current_video_frame(&self) -> Option<&RgbaImage> {
+        self.movie.current_video_frame()
+    }
+
+    fn movie_audio_rate(&self) -> Option<u32> {
+        self.audio
+            .is_enabled()
+            .then(|| self.audio.mixer().sample_rate())
+    }
+
+    fn stop_movie_audio(&self) {
+        let mut m = self.audio.mixer();
+        m.reserve(Slot::Se(MOVIE_AUDIO_CHANNEL));
+        m.stop_se(Some(MOVIE_AUDIO_CHANNEL));
+    }
+
+    /// Ensures `asset` is playing via real `ffmpeg` decoding (with placeholder fallback).
+    pub fn ensure_movie_playing(&mut self, asset: &AssetId) {
+        let rate = self.movie_audio_rate();
+        self.movie
+            .ensure_playing_from_source(asset, self.source.as_ref(), rate);
+    }
+
+    pub fn stop_movie(&mut self) {
+        self.stop_movie_audio();
+        self.movie.stop();
+    }
+
     pub fn apply(&mut self, cmds: &[MediaCommand]) {
         for cmd in cmds {
             debug!(?cmd, "media command");
             match cmd {
-                MediaCommand::PlayMovie { asset } => self.movie.play(asset.clone()),
-                MediaCommand::StopMovie => self.movie.stop(),
+                MediaCommand::PlayMovie { asset } => {
+                    self.stop_movie_audio();
+                    let rate = self.movie_audio_rate();
+                    self.movie
+                        .play_from_source(asset.clone(), self.source.as_ref(), rate);
+                }
+                MediaCommand::StopMovie => self.stop_movie(),
                 other => self.audio.apply(other),
             }
         }
@@ -336,6 +380,7 @@ impl MediaPlayer {
 
     /// User skip (click / Enter / Esc while a movie plays).
     pub fn skip_movie(&mut self) -> Option<InputEvent> {
+        self.stop_movie_audio();
         self.movie.skip()
     }
 
@@ -348,7 +393,18 @@ impl MediaPlayer {
             .into_iter()
             .map(InputEvent::VoiceFinished)
             .collect();
-        events.extend(self.movie.update(dt));
+        let movie_done = self.movie.update(dt);
+        if let Some((asset, pcm)) = self.movie.take_decoded_audio()
+            && self.audio.is_enabled()
+        {
+            let mut m = self.audio.mixer();
+            let generation = m.reserve(Slot::Se(MOVIE_AUDIO_CHANNEL));
+            m.play_se(generation, MOVIE_AUDIO_CHANNEL, asset, pcm, 1.0);
+        }
+        if movie_done.is_some() {
+            self.stop_movie_audio();
+        }
+        events.extend(movie_done);
         events
     }
 }

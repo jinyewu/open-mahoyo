@@ -53,6 +53,7 @@ struct App {
     frames: u64,
     halted: bool,
     failure: Option<String>,
+    last_title_script: String,
 }
 
 pub fn run(session: Session, opts: RunOptions) -> Result<(), String> {
@@ -88,6 +89,7 @@ pub fn run(session: Session, opts: RunOptions) -> Result<(), String> {
         frames: 0,
         halted: false,
         failure: None,
+        last_title_script: String::new(),
     };
     let event_loop = EventLoop::new().map_err(|e| format!("event loop: {e}"))?;
     event_loop.set_control_flow(ControlFlow::Wait);
@@ -189,7 +191,10 @@ impl App {
                     MediaCommand::StopVoice,
                     MediaCommand::StopSe { channel: None },
                 ]);
-                self.media.movie_mut().stop();
+                self.media.stop_movie();
+                if let Some(r) = &mut self.renderer {
+                    r.clear_video_frame();
+                }
                 self.out.scene = self.session.engine.current_snapshot();
                 self.halted = false;
                 self.hovered = None;
@@ -215,7 +220,9 @@ impl App {
                 if out.status == RunStatus::PlayingMovie
                     && let Some(movie) = &out.scene.active_movie
                 {
-                    self.media.movie_mut().ensure_playing(movie);
+                    self.media.ensure_movie_playing(movie);
+                } else if self.media.movie().is_playing() && out.status != RunStatus::PlayingMovie {
+                    self.media.stop_movie();
                 }
                 if out.status != self.out.status {
                     tracing::debug!(status = ?out.status, pc = out.scene.pc, "engine status");
@@ -274,15 +281,16 @@ impl App {
         if self.toast.as_ref().is_some_and(|(_, until)| now >= *until) {
             self.toast = None;
         }
-        let movie_toast = self
-            .media
-            .movie()
-            .current()
-            .map(|m| format!("▶ {m}  ·  Click / Enter ⏭"));
-        let toast = movie_toast
-            .as_deref()
-            .or(self.toast.as_ref().map(|(t, _)| t.as_str()));
+        let playing_movie =
+            self.out.status == RunStatus::PlayingMovie || self.media.movie().is_playing();
+        let toast = self.toast.as_ref().map(|(t, _)| t.as_str());
         let scene = &self.out.scene;
+        if !scene.script_name.is_empty() && scene.script_name != self.last_title_script {
+            self.last_title_script = scene.script_name.clone();
+            if let Some(w) = &self.window {
+                w.set_title(&format!("{} [{}]", self.session.title, scene.script_name));
+            }
+        }
         let frame = UiFrame {
             dialogue: scene.dialogue.as_ref(),
             choices: if self.choices_active() {
@@ -294,10 +302,18 @@ impl App {
             ui_language: self.session.language,
             toast,
             show_hint: true,
+            playing_movie,
         };
         let Some(renderer) = self.renderer.as_mut() else {
             return;
         };
+        if playing_movie {
+            if let Some(video_frame) = self.media.take_video_frame() {
+                renderer.update_video_frame(&video_frame);
+            }
+        } else if renderer.has_video_frame() {
+            renderer.clear_video_frame();
+        }
         if self.ui.render(&frame) {
             let c = self.ui.canvas();
             renderer.set_overlay(c.width, c.height, &c.pixels);

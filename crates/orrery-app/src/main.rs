@@ -32,6 +32,10 @@ struct Cli {
     #[arg(long, value_name = "GAME_DIR")]
     game: Option<PathBuf>,
 
+    /// Starting `.chs` script name for `--game` (e.g. `1_0.chs`, `1_1.chs`, `start_script.chs`).
+    #[arg(long, value_name = "SCRIPT", requires = "game")]
+    script: Option<String>,
+
     /// Text language: zh-Hans | zh-Hant | ja | en.
     #[arg(long, default_value = "zh-Hans", value_parser = input::parse_language)]
     lang: Language,
@@ -89,8 +93,9 @@ fn run(cli: Cli) -> Result<(), String> {
             SteamAssetSource::open(&dir)
                 .map_err(|e| format!("cannot open {}: {e}", dir.display()))?,
         );
-        let engine = MahoyoRuntime::from_steam(Arc::clone(&source), cli.lang)
-            .map_err(|e| format!("failed to start runtime: {e}"))?;
+        let engine =
+            MahoyoRuntime::from_steam_script(Arc::clone(&source), cli.lang, cli.script.as_deref())
+                .map_err(|e| format!("failed to start runtime: {e}"))?;
         let assets: Arc<dyn AssetSource> = source;
         app::Session {
             engine: Box::new(engine),

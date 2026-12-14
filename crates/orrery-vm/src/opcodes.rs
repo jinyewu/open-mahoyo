@@ -1,29 +1,29 @@
 //! Steam stack order follows the recipes and opcode notes in the pinned hunex-chs checkout.
 //! The public PC is an instruction index. Branch operands are byte offsets from code_base.
-use crate::vm::{MahoyoRuntime, State, Tween, Value, Wait, layer};
+use crate::vm::{MahoyoRuntime, State, Value, Wait};
 use orrery_core::*;
 use std::time::Duration;
 
 impl State {
-    fn pop(&mut self) -> Result<Value, EngineError> {
+    pub fn pop(&mut self) -> Result<Value, EngineError> {
         self.stack
             .pop()
             .ok_or_else(|| self.error("stack underflow"))
     }
-    fn word(&mut self) -> Result<i32, EngineError> {
+    pub fn word(&mut self) -> Result<i32, EngineError> {
         match self.pop()? {
             Value::Word(n) => Ok(n),
             Value::Text(_) => Err(self.error("expected integer")),
         }
     }
-    fn words<const N: usize>(&mut self) -> Result<[i32; N], EngineError> {
+    pub fn words<const N: usize>(&mut self) -> Result<[i32; N], EngineError> {
         let mut values = [0; N];
         for value in &mut values {
             *value = self.word()?;
         }
         Ok(values)
     }
-    fn text(&mut self) -> Result<String, EngineError> {
+    pub fn text(&mut self) -> Result<String, EngineError> {
         match self.pop()? {
             Value::Text(s) => Ok(s),
             Value::Word(_) => Err(self.error("expected string")),
@@ -75,7 +75,7 @@ impl State {
         }
         Ok(())
     }
-    fn slot(&mut self, id: i32) -> Result<&mut Layer, EngineError> {
+    pub fn slot(&mut self, id: i32) -> Result<&mut Layer, EngineError> {
         let i = self
             .scene
             .layers
@@ -83,6 +83,32 @@ impl State {
             .position(|l| l.id.0 == id as u32)
             .ok_or_else(|| self.error(format!("missing stage slot {id}")))?;
         Ok(&mut self.scene.layers[i])
+    }
+
+    // A new channel request supersedes pending playback or stop for that channel.
+    fn request_se(
+        &mut self,
+        channel: Option<u8>,
+        cmd: MediaCommand,
+        delay: i32,
+        media: &mut Vec<MediaCommand>,
+    ) {
+        self.delayed.retain(|(_, previous)| {
+            let Some(channel) = channel else {
+                return false;
+            };
+            match previous {
+                MediaCommand::PlaySe { channel: id, .. }
+                | MediaCommand::StopSe { channel: Some(id) } => *id != channel,
+                _ => true,
+            }
+        });
+        if delay > 0 {
+            self.delayed
+                .push((Duration::from_millis(delay as u64), cmd));
+        } else {
+            media.push(cmd);
+        }
     }
 }
 
@@ -99,49 +125,6 @@ impl MahoyoRuntime {
         self.script
             .instruction_index_at(self.script.code_base() + offset as u32 as usize)
             .ok_or_else(|| self.state.error(format!("invalid code offset {offset:#x}")))
-    }
-
-    fn show_layer(&mut self) -> Result<(), EngineError> {
-        let s = &mut self.state;
-        let slot = s.word()?;
-        if !(0..64).contains(&slot) {
-            return Err(s.error("invalid stage slot"));
-        }
-        let name = s.text()?;
-        let [x, y, zoom, alpha, z, _] = s.words()?;
-        let anchor = s.text()?;
-        let _variants_and_region = s.words::<9>()?;
-        let texture = if let Some(source) = &self.source {
-            source.image_id(&name)?
-        } else {
-            AssetId::new(name)
-        };
-        let scale = zoom as f32 / 1000.;
-        let transform = Transform2D {
-            x: x as f32,
-            y: y as f32,
-            scale_x: scale,
-            scale_y: scale,
-            anchor_x: match anchor.as_bytes().first() {
-                Some(b'L') => 0.,
-                Some(b'R') => 1.,
-                _ => 0.5,
-            },
-            anchor_y: match anchor.as_bytes().get(1) {
-                Some(b'T') => 0.,
-                Some(b'B') => 1.,
-                _ => 0.5,
-            },
-            rotation_rad: 0.,
-        };
-        s.set_layer(layer(
-            slot as u32,
-            texture,
-            z,
-            transform,
-            alpha.clamp(0, 255) as f32 / 255.,
-        ));
-        Ok(())
     }
 
     fn message(&mut self, media: &mut Vec<MediaCommand>) -> Result<(), EngineError> {
@@ -176,6 +159,8 @@ impl MahoyoRuntime {
             .get(pc)
             .ok_or_else(|| s.error("PC outside code"))?;
         let op = ins.opcode();
+        #[cfg(test)]
+        self.executed.insert(op);
         let args = ins.operands();
         let mut next = pc + 1;
         match op {
@@ -202,14 +187,40 @@ impl MahoyoRuntime {
             // Message metadata and source debug records have no stack effects.
             0x7b | 0x7f => {}
             0xe9..=0xeb => s.flag(op)?,
+            0xf6 => {
+                s.entry = match s.pop()? {
+                    Value::Word(0) => None,
+                    Value::Text(label) => Some(label),
+                    _ => return Err(s.error("invalid scene entry")),
+                }
+            }
+            0xf3 => {
+                let name = s.text()?;
+                return self.jump_script(&name);
+            }
             0xf7 => {
-                // Default scene entry in the compiler-generated dispatch prologue.
-                let default = matches!(s.pop()?, Value::Word(0));
-                s.stack.push(Value::Word(i32::from(default)));
+                let matched = match s.pop()? {
+                    Value::Word(0) => s.entry.is_none(),
+                    Value::Text(label) => s
+                        .entry
+                        .as_ref()
+                        .is_some_and(|entry| entry.eq_ignore_ascii_case(&label)),
+                    _ => false,
+                };
+                s.stack.push(Value::Word(i32::from(matched)));
             }
             0xf9 => {
                 let reason = s.text()?;
                 return Err(s.error(reason));
+            }
+            0x10e | 0x128 | 0x158 | 0x228 => {
+                let value = s.pop()?;
+                tracing::debug!(op, ?value, "system and progress metadata");
+            }
+            0x131 => s.stack.push(Value::Word(0)),
+            0x152 => {
+                let _duration = s.word()?;
+                s.close_window();
             }
             0x110 => {
                 let [ms, policy, _mode] = s.words()?;
@@ -245,6 +256,26 @@ impl MahoyoRuntime {
                     next = self.target(offset)?;
                 }
             }
+            0x180 => {
+                let [slot, gain, repeat, fade, _old_fade] = s.words()?;
+                let fade_ms = fade.max(0) as u32;
+                if !(1..66).contains(&slot) {
+                    media.push(MediaCommand::StopBgm { fade_ms });
+                } else {
+                    let asset = self
+                        .source
+                        .as_ref()
+                        .ok_or_else(|| s.error("no BGM table"))?
+                        .music_id(slot)?;
+                    media.push(MediaCommand::PlayBgm {
+                        asset,
+                        loop_audio: repeat != 0,
+                        volume: gain.clamp(0, 100) as f32 / 100.,
+                        fade_ms,
+                    });
+                }
+            }
+            0x184 => media.push(MediaCommand::StopBgm { fade_ms: 400 }),
             0x185 => {
                 let [_, ms, wait] = s.words()?;
                 media.push(MediaCommand::StopBgm {
@@ -254,21 +285,37 @@ impl MahoyoRuntime {
                     s.timer(ms, None, false);
                 }
             }
-            0x190 => {
-                let [channel, _mode] = s.words()?;
+            0x190 | 0x197 => {
+                let channel = s.word()? as u8;
+                if op == 0x190 {
+                    s.word()?;
+                }
                 let asset = audio_id(s.text()?);
-                let [gain, _pan, _fade, _delay] = s.words()?;
-                media.push(MediaCommand::PlaySe {
-                    channel: channel as u8,
+                let (gain, delay) = if op == 0x190 {
+                    let [gain, _, _, delay] = s.words()?;
+                    (gain, delay)
+                } else {
+                    let [_, gain, target, _, _, _, delay] = s.words()?;
+                    (if gain < 0 { target } else { gain }, delay)
+                };
+                let cmd = MediaCommand::PlaySe {
+                    channel,
                     asset,
                     volume: gain.clamp(0, 100) as f32 / 100.,
-                });
+                };
+                s.request_se(Some(channel), cmd, delay, media);
             }
-            0x194 => {
-                let [channel, _, _] = s.words()?;
-                media.push(MediaCommand::StopSe {
-                    channel: u8::try_from(channel).ok(),
-                });
+            0x194 | 0x195 => {
+                let channel = u8::try_from(s.word()?).ok();
+                // The host supports delayed dispatch but has no per-SE fade envelope.
+                let delay = if op == 0x195 {
+                    let [_unused, _fade, delay] = s.words()?;
+                    delay
+                } else {
+                    let [delay, _fade] = s.words()?;
+                    delay
+                };
+                s.request_se(channel, MediaCommand::StopSe { channel }, delay, media);
             }
             0x1a0 => {
                 let asset = audio_id(s.text()?);
@@ -279,7 +326,10 @@ impl MahoyoRuntime {
                 let asset = AssetId::new(format!("opening_{}.mp4", s.language.hunex_suffix()));
                 s.scene.active_movie = Some(asset.clone());
                 media.push(MediaCommand::PlayMovie { asset });
-                s.wait = Wait::Movie;
+                // Steam OPENING schedules its separate music track between TOMP and TOMW.
+                if s.scene.script_name != "opening.chs" {
+                    s.wait = Wait::Movie;
+                }
             }
             0x1c1 => {
                 if s.scene.active_movie.is_some() {
@@ -291,51 +341,125 @@ impl MahoyoRuntime {
                 if close == 1 {
                     s.close_window();
                 }
-                s.timer(ms, Some(mode != 0), policy == 0);
+                if self.source.is_some() {
+                    // Steam commits a scene, not a persistent black screen. Approximate
+                    // masked transitions with a black-to-scene dissolve.
+                    s.timer(if mode == 1 { 0 } else { ms }, Some(true), policy == 0);
+                } else {
+                    s.timer(ms, Some(mode != 0), policy == 0);
+                }
             }
-            0x240 => self.show_layer()?,
+            0x201 => {
+                s.words::<6>()?;
+            }
+            0x220..=0x222 => {
+                // Preload hints. Rendering already loads on demand.
+                let n = match op {
+                    0x220 => 6,
+                    0x222 => 8,
+                    _ => 0,
+                };
+                for _ in 0..n {
+                    s.pop()?;
+                }
+            }
+            0x186 | 0x196 | 0x254 | 0x257 | 0x259 | 0x270 | 0x272 | 0x278 | 0x341
+                if !self.strict =>
+            {
+                // Known non-blocking ramps, noise, pulse, shake and keyframe effects.
+                let count = match op {
+                    0x186 => 3,
+                    0x196 => 6,
+                    0x254 | 0x257 => 2,
+                    0x259 | 0x270 => 7,
+                    0x278 => 5,
+                    0x272 | 0x341 => 1,
+                    _ => unreachable!(),
+                };
+                for _ in 0..count {
+                    s.pop()?;
+                }
+                tracing::debug!(script=%s.scene.script_name,pc,opcode=format_args!("{op:#x}"),"deferred effect");
+            }
+            0x240 | 0x242 => self.show_layer(op == 0x242)?,
             0x241 => {
-                let id = s.word()?;
-                s.tweens.retain(|t| id >= 0 && t.slot.0 != id as u32);
-                s.scene.layers.retain(|l| id >= 0 && l.id.0 != id as u32);
+                let slot = s.word()?;
+                s.clear_slot(slot);
             }
+            0x243 | 0x246 => s.motion(op)?,
             0x245 | 0x247 => {
                 let [slot, start, end, ms, _curve] = s.words()?;
                 if op == 0x247 {
                     s.words::<2>()?;
                 }
-                let layer = s.slot(slot)?;
-                let (mask, current) = if op == 0x245 {
-                    (8, layer.opacity)
-                } else {
-                    (4, layer.transform.rotation_rad)
-                };
-                let endpoint = |n: i32| {
-                    if n == i32::MIN {
-                        current
-                    } else if mask == 8 {
-                        n.clamp(0, 255) as f32 / 255.
+                if let Ok(layer) = s.slot(slot) {
+                    let (mask, current) = if op == 0x245 {
+                        (8, layer.opacity)
                     } else {
-                        -(n as f32).to_radians()
-                    }
-                };
-                let total = Duration::from_millis(ms.max(0) as u64);
-                let slot = layer.id;
-                s.tweens.retain(|t| t.slot != slot || t.mask != mask);
-                s.tweens.push(Tween {
-                    slot,
-                    mask,
-                    from: endpoint(start),
-                    to: endpoint(end),
-                    remaining: total,
-                    total,
-                });
-                s.animate(Duration::ZERO);
+                        (4, layer.transform.rotation_rad)
+                    };
+                    let endpoint = |n: i32| {
+                        if n == i32::MIN {
+                            current
+                        } else if mask == 8 {
+                            n.clamp(0, 255) as f32 / 255.
+                        } else {
+                            (n as f32 * 0.01).to_radians()
+                        }
+                    };
+                    s.tween(slot, mask, [endpoint(start), 0.], [endpoint(end), 0.], ms);
+                }
             }
+            0x250 => s.reposition_pivot()?,
             0x251 => {
                 let [id, z] = s.words()?;
-                s.slot(id)?.z = z;
-                s.scene.layers.sort_by_key(|l| (l.z, l.id));
+                if let Ok(l) = s.slot(id) {
+                    l.z = z;
+                    s.scene.layers.sort_by_key(|l| (l.z, l.id));
+                }
+            }
+            0x252 => {
+                let [id, mode, _, _] = s.words()?;
+                if let Ok(l) = s.slot(id) {
+                    l.blend = match mode {
+                        1 | 11 => BlendMode::Add,
+                        2 | 7 => BlendMode::Multiply,
+                        3 | 13 => BlendMode::Screen,
+                        _ => BlendMode::Normal,
+                    };
+                }
+            }
+            0x253 => {
+                let [id, mode, rgb] = s.words()?;
+                if let Ok(l) = s.slot(id) {
+                    l.tint = if mode == 1 {
+                        let c = |shift: u32| ((rgb >> shift) & 255) as f32 / 255.;
+                        ColorRgba {
+                            r: c(16),
+                            g: c(8),
+                            b: c(0),
+                            a: 1.,
+                        }
+                    } else {
+                        ColorRgba::WHITE
+                    };
+                }
+            }
+            0x255 => {
+                let [id, brightness] = s.words()?;
+                if let Ok(l) = s.slot(id) {
+                    let gain = (1. + brightness as f32 / 100.).clamp(0., 2.);
+                    l.tint.r *= gain;
+                    l.tint.g *= gain;
+                    l.tint.b *= gain;
+                }
+            }
+            0x256 => self.variant()?,
+            0x25a => {
+                let [id, enabled] = s.words()?;
+                if let Ok(l) = s.slot(id) {
+                    l.visible = enabled != 0;
+                }
             }
             0x27f => {
                 let [slot, mask, policy] = s.words()?;

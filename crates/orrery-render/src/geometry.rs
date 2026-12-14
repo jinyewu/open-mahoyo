@@ -79,6 +79,49 @@ pub fn quad_corners(t: &Transform2D, tex_w: f32, tex_h: f32) -> [[f32; 2]; 4] {
     })
 }
 
+/// Full-texture UV rect.
+pub const FULL_UV: [f32; 4] = [0.0, 0.0, 1.0, 1.0];
+
+/// Normalized `[u0, v0, u1, v1]` for a layer (`None` = full texture), clamped to `[0, 1]`.
+/// Flipped rects (`u1 < u0`) are kept so sprites can be mirrored.
+pub fn resolve_uv(uv_rect: Option<[f32; 4]>) -> [f32; 4] {
+    uv_rect
+        .filter(|uv| uv.iter().all(|c| c.is_finite()))
+        .map_or(FULL_UV, |uv| uv.map(|c| c.clamp(0.0, 1.0)))
+}
+
+/// Pixel size of the cropped region of a `tex_w x tex_h` texture.
+pub fn cropped_size(tex_w: f32, tex_h: f32, uv: [f32; 4]) -> (f32, f32) {
+    (tex_w * (uv[2] - uv[0]).abs(), tex_h * (uv[3] - uv[1]).abs())
+}
+
+/// Per-corner UVs (TL, TR, BR, BL) for a crop. Cropped edges are inset by half a texel so
+/// linear filtering never bleeds in pixels from neighbouring atlas/stack regions.
+pub fn corner_uvs(uv: [f32; 4], tex_w: f32, tex_h: f32) -> [[f32; 2]; 4] {
+    let [mut u0, mut v0, mut u1, mut v1] = uv;
+    if uv != FULL_UV {
+        let (hu, hv) = (0.5 / tex_w.max(1.0), 0.5 / tex_h.max(1.0));
+        let inset = |a: &mut f32, b: &mut f32, h: f32| {
+            if (*b - *a).abs() > 2.0 * h {
+                let s = (*b - *a).signum() * h;
+                *a += s;
+                *b -= s;
+            }
+        };
+        inset(&mut u0, &mut u1, hu);
+        inset(&mut v0, &mut v1, hv);
+    }
+    [[u0, v0], [u1, v0], [u1, v1], [u0, v1]]
+}
+
+/// Corners of a `src_w x src_h` video frame aspect-fitted (centered) into the logical canvas.
+pub fn fit_canvas(src_w: f32, src_h: f32) -> [[f32; 2]; 4] {
+    let s = (LOGICAL_W / src_w.max(1.0)).min(LOGICAL_H / src_h.max(1.0));
+    let (w, h) = (src_w * s, src_h * s);
+    let (x, y) = ((LOGICAL_W - w) * 0.5, (LOGICAL_H - h) * 0.5);
+    [[x, y], [x + w, y], [x + w, y + h], [x, y + h]]
+}
+
 /// Visible layers sorted by ascending `z`, ties broken by `LayerId`.
 pub fn draw_order(layers: &[Layer]) -> Vec<&Layer> {
     let mut v: Vec<&Layer> = layers
@@ -226,6 +269,58 @@ mod tests {
         ];
         let ids: Vec<u32> = draw_order(&layers).iter().map(|l| l.id.0).collect();
         assert_eq!(ids, vec![2, 1, 5]);
+    }
+
+    #[test]
+    fn uv_rect_resolution_and_crop_size() {
+        assert_eq!(resolve_uv(None), FULL_UV);
+        assert_eq!(
+            resolve_uv(Some([0.0, 0.25, 1.0, 0.5])),
+            [0.0, 0.25, 1.0, 0.5]
+        );
+        assert_eq!(resolve_uv(Some([-1.0, 0.0, 2.0, 1.0])), FULL_UV, "clamped");
+        assert_eq!(resolve_uv(Some([f32::NAN, 0.0, 1.0, 1.0])), FULL_UV);
+        // A 4-language vertical stack: one quarter of a 1920x4320 image is 1920x1080.
+        assert_eq!(
+            cropped_size(1920.0, 4320.0, [0.0, 0.5, 1.0, 0.75]),
+            (1920.0, 1080.0)
+        );
+        assert_eq!(
+            cropped_size(100.0, 50.0, [1.0, 0.0, 0.0, 1.0]),
+            (100.0, 50.0),
+            "mirrored"
+        );
+    }
+
+    #[test]
+    fn corner_uvs_full_and_inset_crop() {
+        assert_eq!(
+            corner_uvs(FULL_UV, 64.0, 64.0),
+            [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]]
+        );
+        let c = corner_uvs([0.0, 0.5, 1.0, 0.75], 4.0, 4.0);
+        assert!(
+            approx(c[0][0], 0.125) && approx(c[2][0], 0.875),
+            "u inset by half a texel"
+        );
+        assert!(
+            approx(c[0][1], 0.5) && approx(c[2][1], 0.75),
+            "1px-tall crop: no room to inset"
+        );
+        let c = corner_uvs([0.0, 0.5, 1.0, 0.75], 4.0, 8.0);
+        assert!(approx(c[0][1], 0.5625) && approx(c[2][1], 0.6875));
+        let m = corner_uvs([1.0, 0.0, 0.0, 1.0], 10.0, 10.0);
+        assert!(m[0][0] > m[1][0], "mirrored crop keeps orientation");
+    }
+
+    #[test]
+    fn video_fit_letterboxes_inside_canvas() {
+        let c = fit_canvas(1280.0, 720.0);
+        assert_eq!(c[0], [0.0, 0.0]);
+        assert_eq!(c[2], [1920.0, 1080.0]);
+        let c = fit_canvas(640.0, 480.0); // 4:3 → pillarboxed
+        assert!(approx(c[0][0], 240.0) && approx(c[2][0], 1680.0));
+        assert!(approx(c[0][1], 0.0) && approx(c[2][1], 1080.0));
     }
 
     #[test]

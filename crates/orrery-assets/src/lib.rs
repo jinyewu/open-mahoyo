@@ -1,6 +1,9 @@
 //! Read-only Steam HFA index and original, procedurally drawn demo textures.
 mod image;
+mod steam11;
 mod synthetic;
+mod tiles;
+pub use steam11::ImageGeometry;
 #[cfg(test)]
 mod tests;
 
@@ -117,6 +120,7 @@ pub struct SteamAssetSource {
     movies: HashMap<String, PathBuf>,
     exe_sha256: Option<String>,
     hfa_count: usize,
+    metadata: steam11::Metadata,
 }
 
 impl SteamAssetSource {
@@ -134,12 +138,16 @@ impl SteamAssetSource {
         let mut movies = HashMap::new();
         let mut exe_sha256 = None;
         let mut hfa_count = 0;
+        let mut metadata = steam11::Metadata::default();
         for path in files {
             let name = key(&path.file_name().unwrap().to_string_lossy());
             if name == "woh.exe" {
                 let mut hash = Sha256::new();
                 io::copy(&mut File::open(&path).map_err(io_error)?, &mut hash).map_err(io_error)?;
                 exe_sha256 = Some(format!("{:x}", hash.finalize()));
+                if exe_sha256.as_deref() == Some(STEAM11_EXE_SHA256) {
+                    metadata = steam11::Metadata::read(&path)?;
+                }
             } else if name.ends_with(".mp4") {
                 movies.insert(name, path);
             } else {
@@ -178,6 +186,7 @@ impl SteamAssetSource {
             movies,
             exe_sha256,
             hfa_count,
+            metadata,
         })
     }
 
@@ -186,8 +195,14 @@ impl SteamAssetSource {
     }
 
     fn entry(&self, name: &str) -> Result<&Entry, AssetError> {
+        let id = key(name);
         self.names
-            .get(&key(name))
+            .get(&id)
+            .or_else(|| {
+                [".hw", ".mzp", ".cbg", ".mzx", ".mzx0", ".hep"]
+                    .into_iter()
+                    .find_map(|ext| self.names.get(&format!("{id}{ext}")))
+            })
             .map(|&i| &self.entries[i])
             .ok_or_else(|| AssetError::NotFound(name.into()))
     }
@@ -314,6 +329,61 @@ impl SteamAssetSource {
             .map(|e| e.name.clone())
     }
 
+    pub fn music_id(&self, slot: i32) -> Result<AssetId, AssetError> {
+        self.metadata
+            .music
+            .get(&slot)
+            .cloned()
+            .ok_or_else(|| AssetError::NotFound(format!("BGM slot {slot}")))
+    }
+
+    pub fn audio_id(&self, name: &str) -> Result<AssetId, AssetError> {
+        let name = key(name);
+        let id = if name.ends_with(".hw") || name.ends_with(".ogg") {
+            name
+        } else {
+            format!("{name}.hw")
+        };
+        self.entry(&id).map(|e| AssetId::new(&e.name))
+    }
+
+    /// Read only the MZP header, never decompress pixels on the VM thread.
+    pub fn image_geometry(&self, id: &AssetId) -> Result<ImageGeometry, AssetError> {
+        let entry = self.entry(id.as_str())?;
+        let layout = self.metadata.images.get(&entry.name);
+        let image = match layout.and_then(|l| l.primary.as_ref()) {
+            Some(primary) => self.entry(primary)?,
+            None => entry,
+        };
+        if !image.name.ends_with(".mzp") || image.size < 12 {
+            return Err(decode_error("no MZP layout"));
+        }
+        let mut file = File::open(&image.path).map_err(io_error)?;
+        file.seek(SeekFrom::Start(image.offset)).map_err(io_error)?;
+        let mut header = [0; 8];
+        file.read_exact(&mut header).map_err(io_error)?;
+        let skip = 8 * u16::from_le_bytes([header[6], header[7]]) as usize;
+        if !header.starts_with(hunex_mzp::MAGIC) || skip + 24 > image.size {
+            return Err(decode_error("invalid MZP header"));
+        }
+        file.seek(SeekFrom::Current(skip as i64))
+            .map_err(io_error)?;
+        let mut descriptor = [0; 16];
+        file.read_exact(&mut descriptor).map_err(io_error)?;
+        let mut canvas = tiles::Grid::parse(&descriptor)?.canvas();
+        let extent = layout.map_or(canvas, |l| l.size);
+        // Do not split tall, full-body character art into quarters.
+        let stacked = layout.is_some() && canvas[1] >= extent[1] * 4;
+        if stacked {
+            canvas[1] /= 4;
+        }
+        Ok(ImageGeometry {
+            canvas,
+            extent,
+            stacked,
+        })
+    }
+
     /// Resolve an extensionless STCH resource name.
     pub fn image_id(&self, name: &str) -> Result<AssetId, AssetError> {
         let name = key(name);
@@ -344,12 +414,26 @@ impl AssetSource for SteamAssetSource {
     }
 
     fn load_image(&self, id: &AssetId) -> Result<RgbaImage, AssetError> {
-        let entry = self.entry(id.as_str())?;
-        image::decode(&entry.decoded()?).map_err(|err| decode_error(format!("{id}: {err}")))
+        let image_id = self.image_id(id.as_str())?;
+        let entry = self.entry(image_id.as_str())?;
+        let patch =
+            image::decode(&entry.decoded()?).map_err(|err| decode_error(format!("{id}: {err}")))?;
+        if let Some(primary) = self
+            .metadata
+            .images
+            .get(&entry.name)
+            .and_then(|l| l.primary.as_ref())
+        {
+            let mut base = image::decode(&self.entry(primary)?.decoded()?)
+                .map_err(|err| decode_error(format!("{primary}: {err}")))?;
+            image::apply_patch(&mut base, &patch);
+            return Ok(base);
+        }
+        Ok(patch)
     }
 
     fn exists(&self, id: &AssetId) -> bool {
         let name = key(id.as_str());
-        self.names.contains_key(&name) || self.movies.contains_key(&name)
+        self.entry(&name).is_ok() || self.movies.contains_key(&name)
     }
 }

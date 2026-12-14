@@ -1,4 +1,4 @@
-use crate::demo;
+use crate::{demo, dialogue};
 use hunex_chs::Script;
 use orrery_assets::SteamAssetSource;
 use orrery_core::*;
@@ -48,6 +48,10 @@ pub(super) struct Tween {
     pub mask: i32,
     pub from: f32,
     pub to: f32,
+    #[serde(default)]
+    pub from_y: f32,
+    #[serde(default)]
+    pub to_y: f32,
     pub remaining: Duration,
     pub total: Duration,
 }
@@ -57,6 +61,12 @@ pub(super) struct State {
     pub scene: SceneSnapshot,
     pub language: Language,
     pub wait: Wait,
+    #[serde(default)]
+    pub sprites: BTreeMap<u32, crate::stage::Sprite>,
+    #[serde(default)]
+    pub entry: Option<String>,
+    #[serde(default)]
+    pub delayed: Vec<(Duration, MediaCommand)>,
     pub stack: Vec<Value>,
     pub tweens: Vec<Tween>,
     pub registers: BTreeMap<u32, i32>,
@@ -107,15 +117,25 @@ impl State {
                 return false;
             };
             t.remaining = t.remaining.saturating_sub(dt);
-            let value = if t.remaining.is_zero() {
-                t.to
+            let left = if t.remaining.is_zero() {
+                0.
             } else {
-                t.to + (t.from - t.to) * t.remaining.as_secs_f32() / t.total.as_secs_f32()
+                t.remaining.as_secs_f32() / t.total.as_secs_f32()
             };
-            if t.mask == 8 {
-                layer.opacity = value;
-            } else {
-                layer.transform.rotation_rad = value;
+            let x = t.to + (t.from - t.to) * left;
+            let y = t.to_y + (t.from_y - t.to_y) * left;
+            match t.mask {
+                1 => {
+                    layer.transform.x = x;
+                    layer.transform.y = y;
+                }
+                2 => {
+                    layer.transform.scale_x = x;
+                    layer.transform.scale_y = y;
+                }
+                4 => layer.transform.rotation_rad = x,
+                8 => layer.opacity = x,
+                _ => {}
             }
             !t.remaining.is_zero()
         });
@@ -168,12 +188,42 @@ pub struct MahoyoRuntime {
     pub(super) script: Script,
     pub(super) state: State,
     slots: BTreeMap<u32, Vec<u8>>,
-    strict: bool,
+    pub(super) strict: bool,
     skip: bool,
     sync_movie: bool,
+    #[cfg(test)]
+    pub(super) executed: std::collections::BTreeSet<u32>,
+}
+
+fn script_id(name: &str) -> String {
+    let mut id = name.to_ascii_lowercase();
+    if !id.ends_with(".chs") {
+        id.push_str(".chs");
+    }
+    id
 }
 
 impl MahoyoRuntime {
+    pub(super) fn jump_script(&mut self, name: &str) -> Result<(), EngineError> {
+        let name = script_id(name);
+        let source = self
+            .source
+            .as_ref()
+            .ok_or_else(|| self.state.error("no script archive"))?;
+        let script = source.load_script(&name)?;
+        self.script = script;
+        let s = &mut self.state;
+        s.scene.script_name = name;
+        s.scene.pc = 0;
+        s.stack.clear();
+        s.registers.clear();
+        s.rows.clear();
+        s.scene.choices.clear();
+        s.pending_voice = None;
+        s.close_window();
+        Ok(())
+    }
+
     pub fn from_steam(
         source: Arc<SteamAssetSource>,
         language: Language,
@@ -187,7 +237,9 @@ impl MahoyoRuntime {
         script_name: Option<&str>,
     ) -> Result<Self, EngineError> {
         let name = match script_name {
-            Some(s) => s.to_string(),
+            Some(s) => script_id(s),
+            None if source.exists(&AssetId::new("start_script.chs")) => "start_script.chs".into(),
+            None if source.exists(&AssetId::new("1_0.chs")) => "1_0.chs".into(),
             None => source
                 .first_script_name()
                 .ok_or_else(|| AssetError::NotFound("*.chs".into()))?,
@@ -208,8 +260,23 @@ impl MahoyoRuntime {
             },
         })?;
         source.load_text(language)?;
-        let background = source.first_image_asset();
+        let main = matches!(
+            name.as_str(),
+            "start_script.chs" | "1_0.chs" | "1_1.chs" | "1_2.chs" | "opening.chs"
+        );
+        let background = if main {
+            None
+        } else {
+            source.first_image_asset()
+        };
+        let logo = AssetId::new("logo.mp4");
+        let play_logo = script_name.is_none() && main && source.exists(&logo);
         let mut vm = Self::new(name, script, language, Some(source));
+        if play_logo {
+            vm.state.scene.active_movie = Some(logo);
+            vm.state.wait = Wait::Movie;
+            vm.sync_movie = true;
+        }
         vm.strict = false;
         if let Some(id) = background {
             vm.state
@@ -242,6 +309,9 @@ impl MahoyoRuntime {
                 },
                 language,
                 wait: Wait::Ready,
+                sprites: BTreeMap::new(),
+                entry: None,
+                delayed: Vec::new(),
                 stack: Vec::new(),
                 tweens: Vec::new(),
                 registers: BTreeMap::new(),
@@ -258,6 +328,8 @@ impl MahoyoRuntime {
             strict: true,
             skip: false,
             sync_movie: false,
+            #[cfg(test)]
+            executed: Default::default(),
         }
     }
 
@@ -267,10 +339,10 @@ impl MahoyoRuntime {
         while let Some((prefix, tail)) = raw.split_once('$') {
             output.push_str(prefix);
             raw = tail;
-            let Some(digits) = tail
-                .get(..6)
-                .filter(|digits| digits.bytes().all(|b| b.is_ascii_digit()))
-            else {
+            let Some(digits) = tail.get(..6).filter(|digits| {
+                digits.bytes().all(|b| b.is_ascii_digit())
+                    && !tail.as_bytes().get(6).is_some_and(u8::is_ascii_digit)
+            }) else {
                 output.push('$');
                 continue;
             };
@@ -285,7 +357,7 @@ impl MahoyoRuntime {
             raw = &tail[6..];
         }
         output.push_str(raw);
-        Ok(output.replace('^', "\n"))
+        Ok(dialogue::plain_text(&output))
     }
 
     // Resolve everything before updating the frame so a missing language is atomic.
@@ -308,7 +380,15 @@ impl MahoyoRuntime {
                         (Some(name.into()), line)
                     })
             } else {
-                (None, line.as_str())
+                let speaker = self
+                    .state
+                    .scene
+                    .dialogue
+                    .as_ref()
+                    .and_then(|d| d.voice_id.as_ref())
+                    .and_then(|id| dialogue::speaker(id, lang))
+                    .map(str::to_owned);
+                (speaker, line.as_str())
             };
             if let Some(dialogue) = &mut self.state.scene.dialogue {
                 dialogue.language = lang;
@@ -317,6 +397,7 @@ impl MahoyoRuntime {
             }
         }
         self.state.language = lang;
+        self.state.localize_images();
         self.state.scene.choices = choices;
         Ok(())
     }
@@ -379,7 +460,8 @@ impl MahoyoRuntime {
                     }
                 }
                 Wait::Timer { .. } => {
-                    self.state.tick_timer(&mut dt, self.skip);
+                    let skip = self.skip && self.state.scene.active_movie.is_none();
+                    self.state.tick_timer(&mut dt, skip);
                     if !matches!(self.state.wait, Wait::Ready) {
                         return Ok(());
                     }
@@ -440,7 +522,8 @@ impl Engine for MahoyoRuntime {
         let mut elapsed = dt;
         for event in events {
             match *event {
-                InputEvent::Advance => self.advance(),
+                InputEvent::Advance if self.state.scene.active_movie.is_none() => self.advance(),
+                InputEvent::Advance => {}
                 InputEvent::SelectChoice(index) => self.select(index),
                 InputEvent::SetLanguage(lang) => self.localize(lang)?,
                 InputEvent::QuickSave(slot) => {
@@ -459,6 +542,16 @@ impl Engine for MahoyoRuntime {
                     if self.state.scene.active_movie.as_ref() == Some(id) =>
                 {
                     self.state.scene.active_movie = None;
+                    // A skip can arrive during the opening's timed BGM pre-roll.
+                    if matches!(self.state.wait, Wait::Timer { .. })
+                        && self.state.scene.script_name == "opening.chs"
+                        && let Some(end) = self.script.instructions()[self.state.scene.pc..]
+                            .iter()
+                            .position(|i| i.opcode() == 0x1c1)
+                    {
+                        self.state.scene.pc += end;
+                        self.state.stack.clear();
+                    }
                     self.sync_movie = false;
                     self.state.wait = Wait::Ready;
                 }
@@ -471,11 +564,24 @@ impl Engine for MahoyoRuntime {
                 None => MediaCommand::StopMovie,
             });
         }
+        self.state.delayed.retain_mut(|(due, cmd)| {
+            *due = due.saturating_sub(elapsed);
+            if due.is_zero() {
+                media.push(cmd.clone());
+                false
+            } else {
+                true
+            }
+        });
         self.run(elapsed, &mut media)?;
         Ok(FrameOutput {
             scene: self.current_snapshot(),
             media,
-            status: self.state.wait.status(),
+            status: if self.state.scene.active_movie.is_some() {
+                RunStatus::PlayingMovie
+            } else {
+                self.state.wait.status()
+            },
         })
     }
 
@@ -496,17 +602,36 @@ impl Engine for MahoyoRuntime {
             .ok_or_else(|| EngineError::Save("unknown save version".into()))?;
         let state: State =
             serde_json::from_slice(payload).map_err(|e| EngineError::Save(e.to_string()))?;
-        if state.scene.script_name != self.state.scene.script_name
-            || state.scene.pc > self.script.instructions().len()
-            || (state.scene.pc == self.script.instructions().len()
-                && !matches!(state.wait, Wait::Done))
-            || (matches!(state.wait, Wait::Movie) != state.scene.active_movie.is_some())
+        let replacement = if state.scene.script_name != self.state.scene.script_name {
+            let source = self
+                .source
+                .as_ref()
+                .ok_or_else(|| EngineError::Save("wrong script".into()))?;
+            Some(
+                source
+                    .load_script(&state.scene.script_name)
+                    .map_err(|e| EngineError::Save(e.to_string()))?,
+            )
+        } else {
+            None
+        };
+        let length = replacement
+            .as_ref()
+            .unwrap_or(&self.script)
+            .instructions()
+            .len();
+        if state.scene.pc > length
+            || (state.scene.pc == length && !matches!(state.wait, Wait::Done))
+            || (matches!(state.wait, Wait::Movie) && state.scene.active_movie.is_none())
             || (matches!(state.wait, Wait::Message) && state.scene.dialogue.is_none())
             || (matches!(state.wait, Wait::Choice(_)) && state.rows.is_empty())
         {
             return Err(EngineError::Save(
                 "invalid continuation for this script".into(),
             ));
+        }
+        if let Some(script) = replacement {
+            self.script = script;
         }
         self.sync_movie |= state.scene.active_movie != self.state.scene.active_movie;
         self.state = state;

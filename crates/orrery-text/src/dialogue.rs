@@ -8,9 +8,57 @@
 use crate::canvas::{Canvas, Rect, Rgba8};
 use crate::fonts::FontStack;
 use crate::layout::{Line, wrap_lines};
-use crate::strings::{hint_text, language_label};
+use crate::strings::{hint_text, language_label, movie_skip_hint};
 use orrery_core::{Choice, Dialogue, LOGICAL_HEIGHT, LOGICAL_WIDTH, Language};
 use std::hash::{DefaultHasher, Hash, Hasher};
+
+/// Normalizes common HuneX `.ctd` inline markup (`\r\n`, `%n`, `<base|ruby>`, inline `<tag>`).
+pub fn sanitize_hunex_text(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let chars: Vec<char> = raw.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        match chars[i] {
+            '\r' => {
+                if chars.get(i + 1) == Some(&'\n') {
+                    i += 1;
+                }
+                out.push('\n');
+            }
+            '\\' if matches!(chars.get(i + 1), Some('n' | 'r')) => {
+                out.push('\n');
+                i += 1;
+            }
+            '%' if matches!(chars.get(i + 1), Some('n' | 'N')) => {
+                out.push('\n');
+                i += 1;
+            }
+            '%' if matches!(chars.get(i + 1), Some('p' | 'P' | 'k' | 'K' | 'w' | 'W')) => {
+                i += 1;
+            }
+            '<' => {
+                if let Some(rel_end) = chars[i + 1..].iter().position(|&c| c == '>') {
+                    let inner: String = chars[i + 1..i + 1 + rel_end].iter().collect();
+                    if let Some((base, _ruby)) = inner.split_once('|') {
+                        out.push_str(base);
+                    } else if let Some((base, _ruby)) = inner.split_once('/')
+                        && !base.is_empty()
+                        && !base.starts_with('/')
+                    {
+                        out.push_str(base);
+                    }
+                    // Otherwise strip pure control tags like `<c=...>` or `</c>`.
+                    i += rel_end + 1;
+                } else {
+                    out.push('<');
+                }
+            }
+            c => out.push(c),
+        }
+        i += 1;
+    }
+    out
+}
 
 pub const DIALOGUE_BOX: Rect = Rect::new(150.0, 772.0, 1620.0, 268.0);
 /// Text area inside the box; the right margin leaves room for hanging punctuation.
@@ -41,6 +89,7 @@ pub struct UiFrame<'a> {
     pub ui_language: Language,
     pub toast: Option<&'a str>,
     pub show_hint: bool,
+    pub playing_movie: bool,
 }
 
 /// Number of characters revealed for a `reveal_progress` in `[0, 1]`.
@@ -129,21 +178,40 @@ impl DialogueRenderer {
 
     /// Re-rasterizes the overlay if `ui` changed; returns `true` when the canvas was updated.
     pub fn render(&mut self, ui: &UiFrame) -> bool {
+        let cleaned = ui.dialogue.map(|d| sanitize_hunex_text(&d.text));
+        let total_chars = cleaned.as_ref().map(|s| s.chars().count()).unwrap_or(0);
         let visible = ui
             .dialogue
-            .map(|d| visible_chars(d.text.chars().count(), d.reveal_progress))
+            .map(|d| visible_chars(total_chars, d.reveal_progress))
             .unwrap_or(0);
         let chrome_key = hash_of(|h| {
-            if let Some(d) = ui.dialogue {
-                (&d.speaker, &d.text, d.language).hash(h);
+            if !ui.playing_movie
+                && let Some(d) = ui.dialogue
+            {
+                (&d.speaker, cleaned.as_deref(), d.language).hash(h);
             }
-            for c in ui.choices {
-                (c.index, &c.label, c.enabled).hash(h);
+            if !ui.playing_movie {
+                for c in ui.choices {
+                    (c.index, &c.label, c.enabled).hash(h);
+                }
             }
-            (ui.hovered_choice, ui.ui_language, ui.toast, ui.show_hint).hash(h);
+            (
+                ui.hovered_choice,
+                ui.ui_language,
+                ui.toast,
+                ui.show_hint,
+                ui.playing_movie,
+            )
+                .hash(h);
         });
         let frame_key = hash_of(|h| {
-            (chrome_key, visible, ui.dialogue.map(|d| d.page_break)).hash(h);
+            (
+                chrome_key,
+                visible,
+                ui.dialogue.map(|d| d.page_break),
+                ui.playing_movie,
+            )
+                .hash(h);
         });
         if self.frame_key == Some(frame_key) {
             return false;
@@ -154,9 +222,11 @@ impl DialogueRenderer {
             self.chrome_key = Some(chrome_key);
         }
         self.canvas.copy_from(&self.chrome);
-        if let Some(d) = ui.dialogue {
-            draw_dialogue_text(&mut self.fonts, &mut self.canvas, d, visible);
-            if visible >= d.text.chars().count() && ui.choices.is_empty() {
+        if !ui.playing_movie
+            && let (Some(d), Some(text)) = (ui.dialogue, cleaned.as_deref())
+        {
+            draw_dialogue_text(&mut self.fonts, &mut self.canvas, d.language, text, visible);
+            if visible >= total_chars && ui.choices.is_empty() {
                 draw_continue_marker(&mut self.canvas, d.page_break);
             }
         }
@@ -211,10 +281,16 @@ fn fit_text(fonts: &mut FontStack, lang: Language, chars: &[char]) -> (f32, Vec<
     last
 }
 
-fn draw_dialogue_text(fonts: &mut FontStack, canvas: &mut Canvas, d: &Dialogue, visible: usize) {
-    let chars: Vec<char> = d.text.chars().collect();
-    let (px, lines) = fit_text(fonts, d.language, &chars);
-    let ascent = fonts.line_metrics(d.language, px).ascent;
+fn draw_dialogue_text(
+    fonts: &mut FontStack,
+    canvas: &mut Canvas,
+    lang: Language,
+    text: &str,
+    visible: usize,
+) {
+    let chars: Vec<char> = text.chars().collect();
+    let (px, lines) = fit_text(fonts, lang, &chars);
+    let ascent = fonts.line_metrics(lang, px).ascent;
     let step = px * LINE_SPACING;
     for (n, line) in lines.iter().enumerate() {
         let baseline = TEXT_RECT.y + ascent + n as f32 * step;
@@ -225,7 +301,7 @@ fn draw_dialogue_text(fonts: &mut FontStack, canvas: &mut Canvas, d: &Dialogue, 
         draw_text(
             fonts,
             canvas,
-            d.language,
+            lang,
             chars[line.start..end].iter().copied(),
             TEXT_RECT.x,
             baseline,
@@ -260,6 +336,18 @@ const BOX_STARS: [(f32, f32, f32, u8, bool); 9] = [
 ];
 
 fn draw_chrome(fonts: &mut FontStack, canvas: &mut Canvas, ui: &UiFrame) {
+    if ui.playing_movie {
+        draw_pill(
+            fonts,
+            canvas,
+            ui.ui_language,
+            movie_skip_hint(ui.ui_language),
+            LOGICAL_HEIGHT as f32 - 66.0,
+            SILVER.with_alpha(200),
+            SILVER.with_alpha(64),
+        );
+        return;
+    }
     if !ui.choices.is_empty() {
         canvas.fill_rect(
             Rect::new(0.0, 0.0, LOGICAL_WIDTH as f32, LOGICAL_HEIGHT as f32),
@@ -555,6 +643,46 @@ mod tests {
     }
 
     #[test]
+    fn sanitize_hunex_text_normalizes_markup_and_ruby() {
+        assert_eq!(
+            sanitize_hunex_text("line1\r\nline2%nline3"),
+            "line1\nline2\nline3"
+        );
+        assert_eq!(sanitize_hunex_text("<魔法|まほう>と<夜/よる>"), "魔法と夜");
+        assert_eq!(
+            sanitize_hunex_text("<c=ff0000>赤</c>%p「正常」"),
+            "赤「正常」"
+        );
+        assert_eq!(sanitize_hunex_text("a < b"), "a < b");
+    }
+
+    #[test]
+    fn playing_movie_hides_dialogue_box_and_draws_skip_pill() {
+        let mut ui_r = DialogueRenderer::new(FontStack::default());
+        let d = dialogue("不应显示", 1.0);
+        ui_r.render(&UiFrame {
+            dialogue: Some(&d),
+            choices: &[],
+            hovered_choice: None,
+            ui_language: Language::ZhHans,
+            toast: None,
+            show_hint: true,
+            playing_movie: true,
+        });
+        let c = ui_r.canvas();
+        let (bx, by) = DIALOGUE_BOX.center();
+        assert_eq!(
+            c.pixel(bx as u32, by as u32)[3],
+            0,
+            "dialogue box hidden during movie"
+        );
+        assert!(
+            c.pixel(LOGICAL_WIDTH - 40, LOGICAL_HEIGHT - 45)[3] > 0,
+            "skip pill drawn near bottom-right"
+        );
+    }
+
+    #[test]
     fn reveal_progress_truncates_characters() {
         assert_eq!(visible_chars(10, 0.0), 0);
         assert_eq!(visible_chars(10, 0.55), 5);
@@ -598,6 +726,7 @@ mod tests {
             ui_language: Language::ZhHans,
             toast: None,
             show_hint: true,
+            playing_movie: false,
         };
         assert!(ui_r.render(&frame));
         let c = ui_r.canvas();
@@ -640,6 +769,7 @@ mod tests {
             ui_language: Language::Ja,
             toast: None,
             show_hint: false,
+            playing_movie: false,
         };
         ui_r.render(&base);
         let rects = choice_rects(2);
@@ -749,6 +879,7 @@ mod tests {
             ui_language: Language::Ja,
             toast: Some("クイックセーブしました"),
             show_hint: true,
+            playing_movie: false,
         });
         // Composite over a night-sky gradient stand-in for the scene.
         let mut bg = Canvas::new(LOGICAL_WIDTH, LOGICAL_HEIGHT);
@@ -790,6 +921,7 @@ mod tests {
             ui_language: Language::Ja,
             toast: Some("クイックセーブしました"),
             show_hint: true,
+            playing_movie: false,
         };
         ui_r.render(&frame);
         let c = ui_r.canvas();

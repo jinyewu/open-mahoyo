@@ -351,3 +351,294 @@ fn quick_load_restores_exact_reveal_and_synchronizes_movie_once() {
     assert_eq!(frame(&mut vm, 0, &[QuickLoad(2)]), movie);
     assert!(frame(&mut vm, 0, &[]).media.is_empty());
 }
+
+#[test]
+#[ignore = "needs the user's original Steam 1.1 install"]
+fn steam_chapter_one() {
+    use orrery_assets::SteamAssetSource;
+    use std::{collections::BTreeSet, sync::Arc};
+    let source =
+        Arc::new(SteamAssetSource::open("/Users/sober/Games/WITCH ON THE HOLY NIGHT").unwrap());
+    let report = source.inspect();
+    assert!(report.exe_matches_steam11);
+    assert_eq!(
+        (
+            report.hfa_count,
+            report.total_entries,
+            report.chs_parsed,
+            report.chs_failed
+        ),
+        (52, 34893, 250, 0)
+    );
+    let mut vm = MahoyoRuntime::from_steam(source.clone(), Language::ZhHans).unwrap();
+    let mut events = vec![];
+    let mut scripts = Vec::new();
+    let mut images = BTreeSet::new();
+    let mut voices = BTreeSet::new();
+    let mut sounds = BTreeSet::new();
+    let mut music = BTreeSet::new();
+    let mut movies = Vec::new();
+    let mut messages = 0;
+    let mut stacked = false;
+    let mut seen_ops = BTreeSet::new();
+    let mut spoken = false;
+    let mut chinese = false;
+    let mut bookmark = None;
+    for _ in 0..10000 {
+        let name = vm.state.scene.script_name.clone();
+        if scripts.last() != Some(&name) {
+            eprintln!("enter {name}, {messages} messages");
+            if name == "1_3.chs" {
+                break;
+            }
+            scripts.push(name);
+            seen_ops.extend(vm.script.instructions().iter().map(|i| i.opcode()));
+        }
+        let out = vm
+            .step(Duration::from_millis(500), &events)
+            .unwrap_or_else(|e| {
+                panic!(
+                    "{} pc {}: {e}",
+                    vm.state.scene.script_name, vm.state.scene.pc
+                )
+            });
+        if matches!(events.as_slice(), [MovieFinished(id)] if id.as_str() == "opening_zc.mp4") {
+            assert!(
+                out.media
+                    .iter()
+                    .any(|cmd| matches!(cmd, MediaCommand::StopBgm { .. })),
+                "OP music not stopped on movie completion: {:?}",
+                out.media
+            );
+        }
+        events.clear();
+        assert!(
+            vm.state.stack.is_empty(),
+            "unbalanced operands at {} pc {}: {}",
+            out.scene.script_name,
+            out.scene.pc,
+            vm.state.stack.len()
+        );
+        for layer in &out.scene.layers {
+            assert!(source.exists(&layer.texture), "{}", layer.texture);
+            images.insert(layer.texture.clone());
+            if !stacked && layer.uv_rect == Some([0., 0.5, 1., 0.75]) {
+                stacked = true;
+                for (lang, v) in [
+                    (Language::Ja, 0.),
+                    (Language::En, 0.25),
+                    (Language::ZhHant, 0.75),
+                    (Language::ZhHans, 0.5),
+                ] {
+                    let localized = frame(&mut vm, 0, &[SetLanguage(lang)]);
+                    let crop = localized
+                        .scene
+                        .layers
+                        .iter()
+                        .find(|l| l.id == layer.id)
+                        .unwrap()
+                        .uv_rect;
+                    assert_eq!(crop, Some([0., v, 1., v + 0.25]));
+                    assert!(localized.media.is_empty());
+                }
+            }
+        }
+        for cmd in out.media {
+            match cmd {
+                MediaCommand::PlayVoice { asset, .. } => {
+                    assert!(voices.insert(asset.clone()), "duplicate {asset}");
+                }
+                MediaCommand::PlaySe { asset, .. } => {
+                    sounds.insert(asset);
+                }
+                MediaCommand::PlayBgm { asset, .. } => {
+                    eprintln!("BGM {asset}");
+                    music.insert(asset);
+                }
+                MediaCommand::PlayMovie { asset } => {
+                    let bytes = source.read_bytes(&asset).unwrap();
+                    assert_eq!(&bytes[4..8], b"ftyp");
+                    eprintln!("movie {asset}: {} bytes", bytes.len());
+                    movies.push(asset);
+                }
+                _ => {}
+            }
+        }
+        match out.status {
+            RunStatus::WaitingForInput => {
+                let line = out.scene.dialogue.unwrap();
+                assert_eq!(line.language, Language::ZhHans);
+                chinese |= line.text.chars().any(|c| ('一'..='鿿').contains(&c));
+                if !spoken && line.speaker.is_some() && line.voice_id.is_some() {
+                    spoken = true;
+                    let mut translations = BTreeSet::new();
+                    for lang in Language::all() {
+                        let switched = frame(&mut vm, 0, &[SetLanguage(lang)]);
+                        assert!(switched.media.is_empty());
+                        let d = switched.scene.dialogue.unwrap();
+                        assert!(d.speaker.is_some());
+                        assert_eq!(d.language, lang);
+                        translations.insert(d.text);
+                    }
+                    assert!(translations.len() >= 2);
+                    frame(&mut vm, 0, &[SetLanguage(Language::ZhHans)]);
+                }
+                if bookmark.is_none() && out.scene.script_name == "1_1.chs" {
+                    bookmark = Some((vm.save_state().unwrap(), vm.current_snapshot()));
+                }
+                if line.reveal_progress == 1. {
+                    messages += 1;
+                    events.push(Advance);
+                }
+            }
+            RunStatus::PlayingMovie if matches!(vm.state.wait, crate::vm::Wait::Movie) => {
+                let id = out.scene.active_movie.unwrap();
+                if id.as_str() == "opening_zc.mp4" {
+                    assert!(music.contains(&AssetId::new("m01s.hw")));
+                }
+                events.push(MovieFinished(id));
+            }
+            RunStatus::Finished => panic!(
+                "unexpected end {} pc {} {:?}",
+                out.scene.script_name,
+                out.scene.pc,
+                out.scene.dialogue.map(|d| d.speaker)
+            ),
+            _ => {}
+        }
+    }
+    eprintln!(
+        "{} distinct opcodes, {messages} messages, {} images, {} SE, {} voices, stacked={stacked}",
+        seen_ops.len(),
+        images.len(),
+        sounds.len(),
+        voices.len()
+    );
+    assert_eq!(
+        scripts,
+        [
+            "start_script.chs",
+            "1_0.chs",
+            "1_1.chs",
+            "opening.chs",
+            "1_2.chs"
+        ]
+    );
+    assert_eq!(vm.state.scene.script_name, "1_3.chs");
+    eprintln!(
+        "{} opcodes executed, unvisited {:x?}",
+        seen_ops.intersection(&vm.executed).count(),
+        seen_ops.difference(&vm.executed).collect::<Vec<_>>()
+    );
+    assert!(spoken && chinese);
+    let (save, snapshot) = bookmark.unwrap();
+    vm.load_state(&save).unwrap();
+    assert!(vm.current_snapshot() == snapshot);
+    assert!(frame(&mut vm, 0, &[]).media.is_empty());
+    let mut direct =
+        MahoyoRuntime::from_steam_script(source.clone(), Language::En, Some("1_1.chs")).unwrap();
+    assert_eq!(direct.current_snapshot().script_name, "1_1.chs");
+    assert!(frame(&mut direct, 0, &[]).scene.active_movie.is_none());
+    for lang in Language::all() {
+        let movie = AssetId::new(format!("opening_{}.mp4", lang.hunex_suffix()));
+        let mut op =
+            MahoyoRuntime::from_steam_script(source.clone(), lang, Some("OPENING")).unwrap();
+        let start = frame(&mut op, 501, &[]);
+        assert!(source.exists(&movie));
+        assert_eq!(start.scene.active_movie.as_ref(), Some(&movie));
+        let skip = frame(&mut op, 0, &[MovieFinished(movie)]);
+        assert_eq!(skip.scene.script_name, "1_2.chs");
+        assert!(
+            skip.media
+                .iter()
+                .all(|cmd| !matches!(cmd, MediaCommand::PlayBgm { .. }))
+        );
+    }
+    assert!(messages >= 500 && voices.len() > 100 && !sounds.is_empty() && stacked);
+    assert_eq!(
+        movies,
+        [AssetId::new("logo.mp4"), AssetId::new("opening_zc.mp4")]
+    );
+    for id in voices.iter().chain(&music).chain(&sounds) {
+        assert!(source.exists(id), "missing {id}");
+    }
+    for id in [
+        voices.first().unwrap(),
+        music.first().unwrap(),
+        sounds.first().unwrap(),
+    ] {
+        let ogg = source.read_bytes(id).unwrap();
+        assert!(ogg.starts_with(b"OggS"));
+        eprintln!("Ogg {id}");
+    }
+    for id in &images {
+        let img = source
+            .load_image(id)
+            .unwrap_or_else(|e| panic!("{id}: {e}"));
+        assert!(img.width > 0 && img.height > 0);
+        if matches!(
+            id.as_str(),
+            "img0408.mzp" | "yam_n_00_01_01.mzp" | "img0409.mzp"
+        ) {
+            eprintln!("{id} {}x{}", img.width, img.height);
+        }
+    }
+    for name in ["IMG0408", "yam_n_00_01_01", "img0409", "black", "img5005"] {
+        assert!(images.contains(&source.image_id(name).unwrap()));
+    }
+}
+
+#[test]
+fn stage_position_and_scale_tween_concurrently() {
+    let mut vm = vm(
+        "_STCH(1,sky,0,0,1000,255,1,,CC);_STCL(0,1,0,0,240,136,800,0);_STZ4(1,1000,1000,2000,3000,800,0,0);_STCF(1,3);_MSAD(done);",
+    );
+    let mid = frame(&mut vm, 400, &[]);
+    let t = mid.scene.layers[0].transform;
+    assert_eq!(mid.status, RunStatus::Running);
+    assert_eq!((t.x, t.y, t.scale_x, t.scale_y), (480., 272., 1.5, 2.));
+    let end = frame(&mut vm, 400, &[]);
+    let t = end.scene.layers[0].transform;
+    assert_eq!((t.x, t.y, t.scale_x), (960., 544., 2.));
+    assert!((t.scale_y - 3.).abs() < 1e-6);
+    assert_eq!(end.status, RunStatus::WaitingForInput);
+}
+
+#[test]
+fn deferred_effect_preserves_stack_and_strict_mode_reports_it() {
+    let mut vm = raw_vm(&[0, 17, 0, 0, 0x341, 9, 1, 0x1b]);
+    assert!(matches!(
+        vm.step(Duration::ZERO, &[]),
+        Err(EngineError::UnimplementedOpcode { opcode: 0x341, .. })
+    ));
+    vm.set_strict_opcodes(false);
+    assert_eq!(frame(&mut vm, 0, &[]).status, RunStatus::Finished);
+    assert_eq!(vm.state.registers[&1], 17);
+}
+
+#[test]
+fn dialogue_strips_controls_and_renders_ruby_base() {
+    assert_eq!(
+        crate::dialogue::plain_text("@x<星|ほし>^a@@b@o@n"),
+        "星\na@b"
+    );
+    assert_eq!(
+        crate::dialogue::speaker(&AssetId::new("unknown_00.hw"), Language::En),
+        None
+    );
+}
+
+#[test]
+fn delayed_se_stop_runs_once_and_new_request_supersedes_it() {
+    let mut vm = raw_vm(&[0, 120, 0, 40, 0, 0, 0, 4, 0x195, 0x1b]);
+    assert!(frame(&mut vm, 0, &[]).media.is_empty());
+    assert!(frame(&mut vm, 119, &[]).media.is_empty());
+    let stop = MediaCommand::StopSe { channel: Some(4) };
+    assert_eq!(frame(&mut vm, 1, &[]).media, std::slice::from_ref(&stop));
+    assert!(frame(&mut vm, 1, &[]).media.is_empty());
+    let mut vm = raw_vm(&[
+        0, 120, 0, 40, 0, 0, 0, 4, 0x195, 0, 0, 0, 0, 0, 4, 0x194, 0x1b,
+    ]);
+    assert_eq!(frame(&mut vm, 0, &[]).media, [stop]);
+    assert!(frame(&mut vm, 120, &[]).media.is_empty());
+}

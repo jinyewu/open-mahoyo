@@ -11,7 +11,7 @@ pub mod geometry;
 pub use geometry::{Viewport, draw_order, quad_corners};
 
 use bytemuck::{Pod, Zeroable};
-use orrery_core::{AssetId, AssetSource, BlendMode, ColorRgba, SceneSnapshot};
+use orrery_core::{AssetId, AssetSource, BlendMode, ColorRgba, RgbaImage, SceneSnapshot};
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use thiserror::Error;
@@ -165,6 +165,7 @@ struct GpuTexture {
 enum TexKey {
     White,
     Overlay,
+    Video,
     Asset(AssetId),
 }
 
@@ -189,6 +190,8 @@ pub struct Compositor {
     white: GpuTexture,
     overlay: Option<GpuTexture>,
     overlay_visible: bool,
+    video: Option<GpuTexture>,
+    video_visible: bool,
     cache: HashMap<AssetId, GpuTexture>,
     failed: HashSet<AssetId>,
     vertex_buf: wgpu::Buffer,
@@ -297,6 +300,8 @@ impl Compositor {
             sampler,
             overlay: None,
             overlay_visible: false,
+            video: None,
+            video_visible: false,
             cache: HashMap::new(),
             failed: HashSet::new(),
             vertex_buf,
@@ -464,10 +469,38 @@ impl Compositor {
         self.overlay_visible = visible && self.overlay.is_some();
     }
 
+    /// Shows a decoded movie frame (any size; aspect-fitted into the 16:9 canvas) on top of
+    /// the scene layers. The GPU texture is reused while the frame size stays the same.
+    pub fn update_video_frame(&mut self, frame: &RgbaImage) {
+        let (w, h) = (frame.width, frame.height);
+        let max = self.device.limits().max_texture_dimension_2d;
+        if w == 0 || h == 0 || w > max || h > max {
+            warn!(w, h, "invalid video frame ignored");
+            return;
+        }
+        match &self.video {
+            Some(t) if t.width == w && t.height == h => {
+                write_rgba(&self.queue, &t._texture, w, h, &frame.pixels);
+            }
+            _ => self.video = Some(self.upload(w, h, &frame.pixels, "orrery-video-frame")),
+        }
+        self.video_visible = true;
+    }
+
+    /// Hides the movie and restores the scene layers (the texture is kept for reuse).
+    pub fn clear_video_frame(&mut self) {
+        self.video_visible = false;
+    }
+
+    pub fn has_video_frame(&self) -> bool {
+        self.video_visible && self.video.is_some()
+    }
+
     fn texture(&self, key: &TexKey) -> Option<&GpuTexture> {
         match key {
             TexKey::White => Some(&self.white),
             TexKey::Overlay => self.overlay.as_ref(),
+            TexKey::Video => self.video.as_ref(),
             TexKey::Asset(id) => self.cache.get(id),
         }
     }
@@ -493,15 +526,16 @@ impl Compositor {
             [0.0, geometry::LOGICAL_H],
         ];
 
+        let full_uv = geometry::corner_uvs(geometry::FULL_UV, 1.0, 1.0);
         let mut push = |verts: &mut Vec<Vertex>,
                         key: TexKey,
                         blend: BlendMode,
                         corners: [[f32; 2]; 4],
+                        uv: [[f32; 2]; 4],
                         color: [f32; 4]| {
             if color[3] <= 0.0 {
                 return;
             }
-            let uv = [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]];
             cmds.push(DrawCmd {
                 key,
                 blend: blend_index(blend),
@@ -522,6 +556,7 @@ impl Compositor {
             TexKey::White,
             BlendMode::Normal,
             full,
+            full_uv,
             vertex_color(scene.clear_color, 1.0),
         );
 
@@ -529,12 +564,14 @@ impl Compositor {
             let Some((w, h)) = self.ensure_texture(&layer.texture, assets) else {
                 continue;
             };
-            let corners = quad_corners(&layer.transform, w as f32, h as f32);
+            let uv = geometry::resolve_uv(layer.uv_rect);
+            let (cw, ch) = geometry::cropped_size(w as f32, h as f32, uv);
             push(
                 &mut verts,
                 TexKey::Asset(layer.texture.clone()),
                 layer.blend,
-                corners,
+                quad_corners(&layer.transform, cw, ch),
+                geometry::corner_uvs(uv, w as f32, h as f32),
                 vertex_color(layer.tint, layer.opacity),
             );
         }
@@ -544,14 +581,35 @@ impl Compositor {
             TexKey::White,
             BlendMode::Normal,
             full,
+            full_uv,
             vertex_color(scene.fade_overlay, 1.0),
         );
+        if let Some(video) = self.video.as_ref().filter(|_| self.video_visible) {
+            // Movies own the whole canvas: black backdrop, then the aspect-fitted frame.
+            push(
+                &mut verts,
+                TexKey::White,
+                BlendMode::Normal,
+                full,
+                full_uv,
+                [0.0, 0.0, 0.0, 1.0],
+            );
+            push(
+                &mut verts,
+                TexKey::Video,
+                BlendMode::Normal,
+                geometry::fit_canvas(video.width as f32, video.height as f32),
+                full_uv,
+                [1.0; 4],
+            );
+        }
         if self.overlay_visible && self.overlay.is_some() {
             push(
                 &mut verts,
                 TexKey::Overlay,
                 BlendMode::Normal,
                 full,
+                full_uv,
                 [1.0; 4],
             );
         }
@@ -750,6 +808,18 @@ impl Renderer {
         self.compositor.set_overlay_visible(visible);
     }
 
+    pub fn update_video_frame(&mut self, frame: &RgbaImage) {
+        self.compositor.update_video_frame(frame);
+    }
+
+    pub fn clear_video_frame(&mut self) {
+        self.compositor.clear_video_frame();
+    }
+
+    pub fn has_video_frame(&self) -> bool {
+        self.compositor.has_video_frame()
+    }
+
     pub fn render(
         &mut self,
         scene: &SceneSnapshot,
@@ -804,13 +874,147 @@ mod gpu_tests {
             let px: [u8; 4] = match id.as_str() {
                 "red" => [255, 0, 0, 255],
                 "grey" => [128, 128, 128, 255],
+                "stack" => return Ok(stack_image()),
                 _ => return Err(AssetError::NotFound(id.0.clone())),
             };
             RgbaImage::new(4, 4, px.repeat(16))
         }
         fn exists(&self, id: &AssetId) -> bool {
-            matches!(id.as_str(), "red" | "grey")
+            matches!(id.as_str(), "red" | "grey" | "stack")
         }
+    }
+
+    /// 4x8 "language stack": 2-row stripes red / green / blue / (white | black halves).
+    fn stack_image() -> RgbaImage {
+        let mut px = Vec::new();
+        for y in 0..8 {
+            for x in 0..4 {
+                px.extend_from_slice(match (y / 2, x / 2) {
+                    (0, _) => &[255, 0, 0, 255],
+                    (1, _) => &[0, 255, 0, 255],
+                    (2, _) => &[0, 0, 255, 255],
+                    (_, 0) => &[255, 255, 255, 255],
+                    _ => &[0, 0, 0, 255],
+                });
+            }
+        }
+        RgbaImage::new(4, 8, px).unwrap()
+    }
+
+    /// Layer whose cropped region is stretched to exactly cover the 1920x1080 canvas.
+    fn crop_layer(uv: Option<[f32; 4]>, crop_w: f32, crop_h: f32) -> Layer {
+        Layer {
+            texture: AssetId::new("stack"),
+            transform: Transform2D {
+                scale_x: 1920.0 / crop_w,
+                scale_y: 1080.0 / crop_h,
+                ..Default::default()
+            },
+            uv_rect: uv,
+            ..layer(1, "stack", 0, 0.0, BlendMode::Normal)
+        }
+    }
+
+    fn assert_uniform(out: &[u8], expected: [u8; 4], what: &str) {
+        for (x, y) in [
+            (0, 0),
+            (W - 1, 0),
+            (0, H - 1),
+            (W - 1, H - 1),
+            (W / 2, H / 2),
+            (W / 2, 0),
+            (0, H / 2),
+        ] {
+            let p = px(out, W, x, y);
+            assert!(
+                close(p, expected),
+                "{what}: pixel ({x},{y}) = {p:?}, expected {expected:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn uv_rect_crops_exactly_without_bleeding() {
+        let Some(mut comp) = compositor() else { return };
+        let scene = |l: Layer| SceneSnapshot {
+            clear_color: ColorRgba::WHITE,
+            layers: vec![l],
+            ..Default::default()
+        };
+        // Third stripe (blue) of the stack: neighbouring red/green/white rows must not bleed.
+        let out = render(
+            &mut comp,
+            &scene(crop_layer(Some([0.0, 0.5, 1.0, 0.75]), 4.0, 2.0)),
+            W,
+            H,
+        );
+        assert_uniform(&out, [0, 0, 255, 255], "blue stripe crop");
+        // Bottom-right quadrant: only the black half of the last stripe.
+        let out = render(
+            &mut comp,
+            &scene(crop_layer(Some([0.5, 0.75, 1.0, 1.0]), 2.0, 2.0)),
+            W,
+            H,
+        );
+        assert_uniform(&out, [0, 0, 0, 255], "black corner crop");
+        // No crop: full texture, top stripe red and bottom-left white.
+        let out = render(&mut comp, &scene(crop_layer(None, 4.0, 8.0)), W, H);
+        assert!(close(px(&out, W, W / 2, 2), [255, 0, 0, 255]));
+        assert!(close(px(&out, W, 2, H - 2), [255, 255, 255, 255]));
+        assert!(close(px(&out, W, W - 2, H - 2), [0, 0, 0, 255]));
+    }
+
+    #[test]
+    fn uv_rect_sets_layer_size_to_cropped_region() {
+        let Some(mut comp) = compositor() else { return };
+        // Unscaled crop of 2x2 texels → a 2x2 logical quad (0.2 px at this target size),
+        // scaled 10x → 20x20 logical px == 2x2 target px at the top-left.
+        let mut l = crop_layer(Some([0.0, 0.0, 0.5, 0.25]), 1.0, 1.0);
+        l.transform.scale_x = 10.0;
+        l.transform.scale_y = 10.0;
+        let scene = SceneSnapshot {
+            clear_color: ColorRgba::WHITE,
+            layers: vec![l],
+            ..Default::default()
+        };
+        let out = render(&mut comp, &scene, W, H);
+        assert!(close(px(&out, W, 0, 0), [255, 0, 0, 255]));
+        assert!(close(px(&out, W, 1, 1), [255, 0, 0, 255]));
+        assert!(
+            close(px(&out, W, 3, 3), [255, 255, 255, 255]),
+            "quad ends at 2px"
+        );
+    }
+
+    #[test]
+    fn video_frame_covers_scene_and_clears() {
+        let Some(mut comp) = compositor() else { return };
+        let scene = SceneSnapshot {
+            clear_color: ColorRgba::WHITE,
+            layers: vec![layer(1, "red", 0, 0.0, BlendMode::Normal)],
+            ..Default::default()
+        };
+        // 16:9 frame (like 1280x720 / 1920x1080) fills the canvas.
+        let green = RgbaImage::new(16, 9, [0, 255, 0, 255].repeat(16 * 9)).unwrap();
+        comp.update_video_frame(&green);
+        assert!(comp.has_video_frame());
+        let out = render(&mut comp, &scene, W, H);
+        assert_uniform(&out, [0, 255, 0, 255], "16:9 video");
+        // 4:3 frame is pillarboxed with black inside the canvas (scene hidden).
+        let magenta = RgbaImage::new(4, 3, [255, 0, 255, 255].repeat(12)).unwrap();
+        comp.update_video_frame(&magenta);
+        let out = render(&mut comp, &scene, W, H);
+        assert!(
+            close(px(&out, W, 3, H / 2), [0, 0, 0, 255]),
+            "pillar is black"
+        );
+        assert!(close(px(&out, W, W / 2, H / 2), [255, 0, 255, 255]));
+        // Clearing restores the scene layers.
+        comp.clear_video_frame();
+        assert!(!comp.has_video_frame());
+        let out = render(&mut comp, &scene, W, H);
+        assert!(close(px(&out, W, 10, 50), [255, 0, 0, 255]));
+        assert!(close(px(&out, W, 180, 50), [255, 255, 255, 255]));
     }
 
     const W: u32 = 192;

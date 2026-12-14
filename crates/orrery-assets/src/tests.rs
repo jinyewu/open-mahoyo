@@ -242,3 +242,58 @@ fn synthetic_images_have_straight_alpha_and_are_cached() {
         }
     }
 }
+
+#[test]
+fn indexed_tiles_clip_padding_and_remove_duplicate_edges() {
+    let mut header = Vec::new();
+    for n in [8u16, 4, 4, 4, 2, 1] {
+        header.extend(n.to_le_bytes());
+    }
+    header.extend([1, 0, 0x11, 1]);
+    header.resize(16 + 1024 + 2, 0);
+    let slot = 16 + 16 * 4;
+    header[slot..slot + 4].copy_from_slice(&[1, 2, 3, 0x80]);
+    let left = hunex_mzx::compress(&[8; 16]);
+    let right = hunex_mzx::compress(&[0; 16]);
+    let bytes = hunex_mzp::write(&[&header, &left, &right]).unwrap();
+    let img = image::decode(&bytes).unwrap();
+    assert_eq!((img.width, img.height), (6, 4));
+    for row in img.pixels.as_chunks::<24>().0 {
+        assert_eq!(&row[..12], [1, 2, 3, 255].repeat(3));
+        assert_eq!(row[12..], [0; 12]);
+    }
+}
+
+#[test]
+fn truecolor_planar_tiles_and_nonzero_patch_key() {
+    let mut header = Vec::new();
+    for n in [2u16, 1, 2, 1, 1, 1] {
+        header.extend(n.to_le_bytes());
+    }
+    header.extend([11, 0, 20, 0, 1]);
+    let pixels = hunex_mzx::compress(&[0, 0xf8, 0xe0, 0x07, 0x1f, 0xe0, 255, 128]);
+    let mut img = tiles::decode(&[&header, &pixels]).unwrap();
+    assert_eq!(&*img.pixels, [248, 3, 7, 255, 7, 252, 0, 128]);
+    let patch = RgbaImage::new(2, 1, vec![0, 0, 0, 0, 10, 20, 30, 1]).unwrap();
+    image::apply_patch(&mut img, &patch);
+    assert_eq!(&*img.pixels, [248, 3, 7, 255, 10, 20, 30, 1]);
+}
+
+#[test]
+fn movie_reads_only_the_requested_archive_entry() {
+    let dir = Fixture::new();
+    let payload = b"\0\0\0\x18ftypisom".to_vec();
+    dir.archive(
+        "media.hfa",
+        vec![
+            ("before", vec![1; 4]),
+            ("test.mp4", payload.clone()),
+            ("after", vec![9; 16]),
+        ],
+    );
+    let source = dir.open();
+    assert_eq!(
+        &*source.read_bytes(&AssetId::new("TEST.MP4")).unwrap(),
+        payload
+    );
+}

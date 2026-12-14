@@ -13,10 +13,19 @@ pub fn language_label(lang: Language) -> &'static str {
 
 pub fn hint_text(lang: Language) -> &'static str {
     match lang {
-        Language::ZhHans => "L 切换语言 · F5 快存 · F9 快读 · Esc 退出",
-        Language::ZhHant => "L 切換語言 · F5 快存 · F9 快讀 · Esc 離開",
-        Language::Ja => "L 言語切替 · F5 セーブ · F9 ロード · Esc 終了",
-        Language::En => "L Language · F5 Save · F9 Load · Esc Quit",
+        Language::ZhHans => "L 切换语言 · A 自动 · Ctrl 快进 · F5/F9 存读 · F 全屏",
+        Language::ZhHant => "L 切換語言 · A 自動 · Ctrl 快進 · F5/F9 存讀 · F 全螢幕",
+        Language::Ja => "L 言語 · A オート · Ctrl スキップ · F5/F9 保存読込 · F 全画面",
+        Language::En => "L Lang · A Auto · Ctrl Skip · F5/F9 Save/Load · F Fullscreen",
+    }
+}
+
+pub fn movie_skip_hint(lang: Language) -> &'static str {
+    match lang {
+        Language::ZhHans => "点击或按 Space / Enter 跳过影片",
+        Language::ZhHant => "點擊或按 Space / Enter 跳過影片",
+        Language::Ja => "クリック / Space / Enter でムービーをスキップ",
+        Language::En => "Click or press Space / Enter to skip movie",
     }
 }
 

@@ -14,10 +14,8 @@ pub fn decode(data: &[u8]) -> Result<RgbaImage, AssetError> {
         return RgbaImage::new(img.header.width as u32, img.header.height as u32, img.rgba);
     }
     if data.starts_with(hunex_mzp::MAGIC) {
-        // hunex-image handles MZX0, tiled HEP and the swizzled atlas palette.
         let container = hunex_mzp::parse(data).map_err(decode_error)?;
-        let img = hunex_image::decode(&container.entries).map_err(decode_error)?;
-        return RgbaImage::new(img.width as u32, img.height as u32, img.rgba);
+        return super::tiles::decode(&container.entries);
     }
     if hunex_mzx::is_mzx0(data) {
         return hep(&hunex_mzx::decompress(data).map_err(decode_error)?);
@@ -82,4 +80,24 @@ pub fn font_page(
         });
     }
     Ok(FontAtlasData { glyphs, atlas })
+}
+
+// Native expression patches use nonzero alpha as a replacement key, not source-over.
+pub fn apply_patch(base: &mut RgbaImage, patch: &RgbaImage) {
+    let pixels = std::sync::Arc::make_mut(&mut base.pixels);
+    for (dest, src) in pixels
+        .chunks_mut(base.width as usize * 4)
+        .zip(patch.pixels.chunks(patch.width as usize * 4))
+    {
+        for (to, from) in dest
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .zip(src.as_chunks::<4>().0)
+        {
+            if from[3] != 0 {
+                *to = *from;
+            }
+        }
+    }
 }

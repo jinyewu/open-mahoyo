@@ -539,9 +539,6 @@ impl App {
                         self.status_message = Some(err);
                     }
                 }
-                GuiAction::StartDemo => {
-                    self.start_demo_session();
-                }
                 GuiAction::SaveSlot(slot) => {
                     let result = if let Some(play) = self.play.as_ref() {
                         if play.is_demo {

@@ -340,7 +340,7 @@ fn draw_launcher_with_logo(
             }
         });
 
-    // Right panel only when requested or when game dir is missing/invalid.
+    // Full-height docked translucent right sheet (blends smoothly instead of a jarring black sticker).
     let show_panel = *tab != LauncherTab::Play || !valid;
     if show_panel {
         let panel_tab = if *tab == LauncherTab::Play {
@@ -350,91 +350,111 @@ fn draw_launcher_with_logo(
         };
         let panel_w = match panel_tab {
             LauncherTab::Settings | LauncherTab::Play => 420.0_f32,
-            LauncherTab::Chapters => 460.0_f32,
+            LauncherTab::Chapters => 440.0_f32,
             LauncherTab::Saves => 520.0_f32,
         }
-        .min((screen.width() - 360.0).max(340.0));
-        let max_scroll_h = (screen.height() - 180.0).clamp(240.0, 480.0);
+        .min((screen.width() - 340.0).max(340.0));
 
-        egui::Area::new(Id::new("launcher_panel"))
-            .anchor(Align2::RIGHT_CENTER, vec2(-44.0, -12.0))
+        // Gentle full-screen dim so the daylight artwork recedes calmly behind the sheet.
+        bg.rect_filled(screen, CornerRadius::ZERO, Color32::from_black_alpha(64));
+
+        egui::SidePanel::right("launcher_sheet")
+            .exact_width(panel_w)
+            .resizable(false)
+            .show_separator_line(false)
+            .frame(
+                Frame::NONE
+                    .fill(Color32::from_rgba_unmultiplied(15, 17, 22, 228))
+                    .inner_margin(Margin {
+                        left: 28,
+                        right: 28,
+                        top: 32,
+                        bottom: 24,
+                    }),
+            )
             .show(ctx, |ui| {
-                panel_frame().show(ui, |ui| {
-                    ui.set_width(panel_w - 40.0);
-                    ui.horizontal(|ui| {
-                        let heading = match panel_tab {
-                            LauncherTab::Saves => s.tab_saves,
-                            LauncherTab::Chapters => s.tab_chapters,
-                            LauncherTab::Settings | LauncherTab::Play => s.tab_settings,
-                        };
-                        ui.label(RichText::new(heading).size(16.0).color(TEXT).strong());
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if valid && icon_close(ui).clicked() {
-                                *tab = LauncherTab::Play;
-                            }
-                        });
-                    });
-                    ui.add_space(8.0);
-                    hairline(ui);
-                    ui.add_space(12.0);
+                // Single subtle vertical left hairline on the sheet edge.
+                let r = ui.max_rect().expand2(vec2(28.0, 32.0));
+                ui.painter().line_segment(
+                    [
+                        pos2(r.left(), screen.top()),
+                        pos2(r.left(), screen.bottom()),
+                    ],
+                    Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 22)),
+                );
 
-                    match panel_tab {
-                        LauncherTab::Settings | LauncherTab::Play => {
-                            dir_section(ui, model.dir_status, s, actions);
-                            ui.add_space(14.0);
-                            hairline(ui);
-                            ui.add_space(12.0);
-                            settings_rows(ui, model.config, s, actions);
+                ui.horizontal(|ui| {
+                    let heading = match panel_tab {
+                        LauncherTab::Saves => s.tab_saves,
+                        LauncherTab::Chapters => s.tab_chapters,
+                        LauncherTab::Settings | LauncherTab::Play => s.tab_settings,
+                    };
+                    ui.label(RichText::new(heading).size(17.0).color(TEXT).strong());
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if valid && icon_close(ui).clicked() {
+                            *tab = LauncherTab::Play;
                         }
-                        LauncherTab::Chapters => {
-                            egui::ScrollArea::vertical()
-                                .id_salt("launcher_chapters")
-                                .min_scrolled_height(max_scroll_h)
-                                .max_height(max_scroll_h)
-                                .auto_shrink([false, true])
-                                .show(ui, |ui| {
-                                    if model.chapters.is_empty() {
-                                        ui.label(
-                                            RichText::new(s.no_chapters).size(13.0).color(MUTED),
-                                        );
-                                    } else {
-                                        for ch in model.chapters {
-                                            if chapter_row(
-                                                ui,
-                                                ch.label(model.config.language),
-                                                ch.script,
-                                                valid,
-                                            )
-                                            .clicked()
-                                            {
-                                                actions.push(GuiAction::StartChapter(
-                                                    ch.script.to_owned(),
-                                                ));
-                                            }
+                    });
+                });
+                ui.add_space(12.0);
+                hairline(ui);
+                ui.add_space(16.0);
+
+                match panel_tab {
+                    LauncherTab::Settings | LauncherTab::Play => {
+                        dir_section(ui, model.dir_status, s, actions);
+                        ui.add_space(18.0);
+                        hairline(ui);
+                        ui.add_space(16.0);
+                        settings_rows(ui, model.config, s, actions);
+                    }
+                    LauncherTab::Chapters => {
+                        let avail_h = ui.available_height().max(200.0);
+                        egui::ScrollArea::vertical()
+                            .id_salt("launcher_chapters")
+                            .min_scrolled_height(avail_h)
+                            .max_height(avail_h)
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                if model.chapters.is_empty() {
+                                    ui.label(RichText::new(s.no_chapters).size(13.0).color(MUTED));
+                                } else {
+                                    for ch in model.chapters {
+                                        if chapter_row(
+                                            ui,
+                                            ch.label(model.config.language),
+                                            ch.script,
+                                            valid,
+                                        )
+                                        .clicked()
+                                        {
+                                            actions.push(GuiAction::StartChapter(
+                                                ch.script.to_owned(),
+                                            ));
                                         }
                                     }
-                                });
-                        }
-                        LauncherTab::Saves => {
-                            egui::ScrollArea::vertical()
-                                .id_salt("launcher_saves")
-                                .min_scrolled_height(max_scroll_h)
-                                .max_height(max_scroll_h)
-                                .auto_shrink([false, true])
-                                .show(ui, |ui| {
-                                    slot_grid(ui, model.slots, SlotMode::Load, valid, s, actions);
-                                });
-                        }
+                                }
+                            });
                     }
-                });
+                    LauncherTab::Saves => {
+                        let avail_h = ui.available_height().max(200.0);
+                        egui::ScrollArea::vertical()
+                            .id_salt("launcher_saves")
+                            .min_scrolled_height(avail_h)
+                            .max_height(avail_h)
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                slot_grid(ui, model.slots, SlotMode::Load, valid, s, actions);
+                            });
+                    }
+                }
             });
     }
 
-    // Minimal footer
+    // Minimal footer (bottom-left only; bottom-right left clean).
     egui::Area::new(Id::new("launcher_footer"))
         .fixed_pos(pos2(screen.left() + 64.0, screen.bottom() - 36.0))
         .show(ctx, |ui| {
-            ui.set_width((screen.width() - 108.0).max(320.0));
             ui.horizontal(|ui| {
                 let (dot, info) = match model.dir_status {
                     GameDirStatus::Valid {
@@ -453,17 +473,12 @@ fn draw_launcher_with_logo(
                 if text_link(ui, s.change_dir, TEXT).clicked() {
                     actions.push(GuiAction::PickGameDir);
                 }
+                ui.label(RichText::new("·").size(12.0).color(MUTED));
+                ui.label(RichText::new(format!("v{VERSION}")).size(11.5).color(MUTED));
                 if let Some(msg) = model.status_message {
                     ui.add_space(10.0);
                     ui.label(RichText::new(msg).size(12.0).color(TEXT));
                 }
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.label(RichText::new(format!("v{VERSION}")).size(11.5).color(TEXT));
-                    ui.label(RichText::new("·").size(12.0).color(SUB));
-                    if text_link(ui, s.demo, TEXT).clicked() {
-                        actions.push(GuiAction::StartDemo);
-                    }
-                });
             });
         });
 }
@@ -494,21 +509,19 @@ fn title_item(
 
     if ui.is_rect_visible(rect) {
         let p = ui.painter();
+        let x = rect.left() + 14.0;
         if hot {
-            p.rect_filled(
-                rect,
-                CornerRadius::same(6),
-                Color32::from_rgba_unmultiplied(255, 255, 255, 22),
-            );
+            let bar =
+                Rect::from_center_size(pos2(rect.left() + 2.0, rect.center().y), vec2(2.0, 18.0));
+            p.rect_filled(bar, CornerRadius::same(1), Color32::WHITE);
         }
         let color = if !enabled {
             MUTED
         } else if hot {
             Color32::WHITE
         } else {
-            TEXT
+            TEXT.gamma_multiply(0.88)
         };
-        let x = rect.left() + 12.0;
         let y = if sub.is_some() {
             rect.top() + 17.0
         } else {
@@ -520,7 +533,7 @@ fn title_item(
             Align2::LEFT_CENTER,
             label,
             font.clone(),
-            Color32::from_black_alpha(130),
+            Color32::from_black_alpha(135),
         );
         p.text(pos2(x, y), Align2::LEFT_CENTER, label, font, color);
         if let Some(sub_text) = sub {
@@ -947,13 +960,10 @@ fn dir_section(ui: &mut Ui, status: &GameDirStatus, s: &Strings, actions: &mut V
 }
 
 fn settings_rows(ui: &mut Ui, config: &AppConfig, s: &Strings, actions: &mut Vec<GuiAction>) {
-    const LABEL_W: f32 = 60.0;
+    const LABEL_W: f32 = 56.0;
 
     ui.horizontal(|ui| {
-        ui.add_sized(
-            vec2(LABEL_W, 24.0),
-            Label::new(RichText::new(s.language).size(13.0).color(SUB)),
-        );
+        left_label(ui, LABEL_W, 24.0, s.language);
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             for &(lang, label) in LANGUAGES.iter().rev() {
                 if seg_button(ui, label, config.language == lang).clicked()
@@ -964,7 +974,7 @@ fn settings_rows(ui: &mut Ui, config: &AppConfig, s: &Strings, actions: &mut Vec
             }
         });
     });
-    ui.add_space(8.0);
+    ui.add_space(10.0);
 
     let mut bgm = config.bgm_volume;
     let mut se = config.se_volume;
@@ -976,13 +986,10 @@ fn settings_rows(ui: &mut Ui, config: &AppConfig, s: &Strings, actions: &mut Vec
     if changed {
         actions.push(GuiAction::SetVolumes { bgm, se, voice });
     }
-    ui.add_space(8.0);
+    ui.add_space(10.0);
 
     ui.horizontal(|ui| {
-        ui.add_sized(
-            vec2(LABEL_W, 24.0),
-            Label::new(RichText::new(s.fullscreen).size(13.0).color(SUB)),
-        );
+        left_label(ui, LABEL_W, 24.0, s.fullscreen);
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             let mut fs = config.fullscreen;
             if ui.checkbox(&mut fs, "").changed() {
@@ -992,25 +999,39 @@ fn settings_rows(ui: &mut Ui, config: &AppConfig, s: &Strings, actions: &mut Vec
     });
 }
 
+fn left_label(ui: &mut Ui, width: f32, height: f32, text: &str) {
+    ui.allocate_ui_with_layout(
+        vec2(width, height),
+        Layout::left_to_right(Align::Center),
+        |ui| {
+            ui.label(
+                RichText::new(text)
+                    .size(13.0)
+                    .color(Color32::from_rgb(202, 206, 216)),
+            );
+        },
+    );
+}
+
 fn volume_row(ui: &mut Ui, label_w: f32, label: &str, value: &mut f32) -> bool {
     let mut changed = false;
     ui.horizontal(|ui| {
-        ui.add_sized(
-            vec2(label_w, 22.0),
-            Label::new(RichText::new(label).size(13.0).color(SUB)),
-        );
+        left_label(ui, label_w, 24.0, label);
         let pct = (*value * 100.0).round() as i32;
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            ui.add_sized(
-                vec2(38.0, 22.0),
-                Label::new(
-                    RichText::new(format!("{pct}%"))
-                        .size(12.0)
-                        .monospace()
-                        .color(MUTED),
-                ),
+            ui.allocate_ui_with_layout(
+                vec2(40.0, 24.0),
+                Layout::right_to_left(Align::Center),
+                |ui| {
+                    ui.label(
+                        RichText::new(format!("{pct}%"))
+                            .size(12.0)
+                            .monospace()
+                            .color(SUB),
+                    );
+                },
             );
-            let w = (ui.available_width() - 8.0).clamp(80.0, 220.0);
+            let w = (ui.available_width() - 8.0).clamp(80.0, 230.0);
             ui.spacing_mut().slider_width = w;
             if ui
                 .add(egui::Slider::new(value, 0.0..=1.0).show_value(false))
@@ -1294,7 +1315,6 @@ struct Strings {
     tab_settings: &'static str,
     continue_: &'static str,
     new_game: &'static str,
-    demo: &'static str,
     resume: &'static str,
     save_progress: &'static str,
     return_launcher: &'static str,
@@ -1332,7 +1352,6 @@ const fn strings(lang: Language) -> &'static Strings {
             tab_settings: "设置",
             continue_: "继续游戏",
             new_game: "新游戏",
-            demo: "演示",
             resume: "继续游玩",
             save_progress: "保存进度",
             return_launcher: "返回标题",
@@ -1367,7 +1386,6 @@ const fn strings(lang: Language) -> &'static Strings {
             tab_settings: "設定",
             continue_: "繼續遊戲",
             new_game: "新遊戲",
-            demo: "演示",
             resume: "繼續遊玩",
             save_progress: "保存進度",
             return_launcher: "返回標題",
@@ -1402,7 +1420,6 @@ const fn strings(lang: Language) -> &'static Strings {
             tab_settings: "設定",
             continue_: "つづきから",
             new_game: "はじめから",
-            demo: "デモ",
             resume: "再開",
             save_progress: "セーブ",
             return_launcher: "タイトルへ",
@@ -1437,7 +1454,6 @@ const fn strings(lang: Language) -> &'static Strings {
             tab_settings: "Settings",
             continue_: "Continue",
             new_game: "New Game",
-            demo: "Demo",
             resume: "Resume",
             save_progress: "Save",
             return_launcher: "Title Screen",

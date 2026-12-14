@@ -124,7 +124,6 @@ pub enum GuiAction {
     ContinueAutoSave,
     StartNewGame,
     StartChapter(String),
-    StartDemo,
     SaveSlot(usize),
     LoadSlot(usize),
     DeleteSlot(usize),

@@ -458,9 +458,9 @@ fn draw_launcher_with_logo(
                     ui.label(RichText::new(msg).size(12.0).color(TEXT));
                 }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.label(RichText::new(format!("v{VERSION}")).size(11.5).color(SUB));
-                    ui.label(RichText::new("·").size(12.0).color(MUTED));
-                    if text_link(ui, s.demo, SUB).clicked() {
+                    ui.label(RichText::new(format!("v{VERSION}")).size(11.5).color(TEXT));
+                    ui.label(RichText::new("·").size(12.0).color(SUB));
+                    if text_link(ui, s.demo, TEXT).clicked() {
                         actions.push(GuiAction::StartDemo);
                     }
                 });
@@ -983,10 +983,12 @@ fn settings_rows(ui: &mut Ui, config: &AppConfig, s: &Strings, actions: &mut Vec
             vec2(LABEL_W, 24.0),
             Label::new(RichText::new(s.fullscreen).size(13.0).color(SUB)),
         );
-        let mut fs = config.fullscreen;
-        if ui.checkbox(&mut fs, "").changed() {
-            actions.push(GuiAction::SetFullscreen(fs));
-        }
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            let mut fs = config.fullscreen;
+            if ui.checkbox(&mut fs, "").changed() {
+                actions.push(GuiAction::SetFullscreen(fs));
+            }
+        });
     });
 }
 

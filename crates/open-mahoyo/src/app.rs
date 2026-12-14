@@ -935,7 +935,13 @@ impl App {
 
         let had_actions = !actions.is_empty();
         self.handle_gui_actions(actions, event_loop);
-        if wants_repaint || had_actions || self.play.is_some() || self.opts.smoke_frames.is_some() {
+        // Always paint the first few startup frames so egui's initial font/area layout appears immediately.
+        if self.frames < 4
+            || wants_repaint
+            || had_actions
+            || self.play.is_some()
+            || self.opts.smoke_frames.is_some()
+        {
             window.request_redraw();
         }
     }

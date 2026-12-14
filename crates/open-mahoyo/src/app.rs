@@ -4,12 +4,14 @@
 use crate::gui::GuiLayer;
 use crate::input::{Action, confirm_action, key_action, next_language};
 use crate::state::{
-    AppConfig, ChapterEntry, GameDirStatus, GuiAction, LauncherModel, PauseModel, SaveSlotInfo,
+    AppConfig, ChapterEntry, GameDirStatus, GuiAction, LauncherModel, LauncherStyle, PauseModel,
+    SaveSlotInfo,
 };
 use crate::storage;
 use mahoyo_assets::{SteamAssetSource, SyntheticAssetSource};
 use mahoyo_core::{
-    AssetSource, ColorRgba, Engine, FrameOutput, InputEvent, Language, MediaCommand, RunStatus,
+    AssetId, AssetSource, BlendMode, ColorRgba, Engine, FrameOutput, InputEvent, Language, Layer,
+    LayerId, MediaCommand, RgbaImage, RunStatus, SceneSnapshot, Transform2D,
 };
 use mahoyo_media::{Bus, MediaPlayer};
 use mahoyo_render::{FrameStatus, Renderer};
@@ -39,6 +41,12 @@ const LAUNCHER_CLEAR: ColorRgba = ColorRgba {
     b: 0.105,
     a: 1.0,
 };
+const DESKTOP_CLEAR: ColorRgba = ColorRgba {
+    r: 0.067,
+    g: 0.067,
+    b: 0.075,
+    a: 1.0,
+};
 
 #[derive(Debug, Clone)]
 pub enum LaunchMode {
@@ -54,6 +62,7 @@ pub enum LaunchMode {
 #[derive(Debug, Clone, Default)]
 pub struct RunOptions {
     pub lang_override: Option<Language>,
+    pub style_override: Option<LauncherStyle>,
     pub smoke_frames: Option<u64>,
     pub fullscreen: bool,
     pub mute: bool,
@@ -94,6 +103,12 @@ struct App {
     gui: Option<GuiLayer>,
     ui: DialogueRenderer,
     dir_status: GameDirStatus,
+    launcher_source: Option<Arc<SteamAssetSource>>,
+    launcher_fallback: Arc<SyntheticAssetSource>,
+    launcher_scene: SceneSnapshot,
+    launcher_bg_img: Option<RgbaImage>,
+    launcher_logo_img: Option<RgbaImage>,
+    artwork_dirty: bool,
     chapters: Vec<ChapterEntry>,
     slots: Vec<Option<SaveSlotInfo>>,
     has_auto_save: bool,
@@ -109,6 +124,9 @@ pub fn run(mode: LaunchMode, opts: RunOptions) -> Result<(), String> {
     let mut config = storage::load_config();
     if let Some(lang) = opts.lang_override {
         config.language = lang;
+    }
+    if let Some(style) = opts.style_override {
+        config.launcher_style = style;
     }
     if opts.fullscreen {
         config.fullscreen = true;
@@ -129,6 +147,12 @@ pub fn run(mode: LaunchMode, opts: RunOptions) -> Result<(), String> {
         gui: None,
         ui,
         dir_status: GameDirStatus::Unset,
+        launcher_source: None,
+        launcher_fallback: Arc::new(SyntheticAssetSource::new()),
+        launcher_scene: fallback_launcher_scene(),
+        launcher_bg_img: None,
+        launcher_logo_img: None,
+        artwork_dirty: true,
         chapters: Vec::new(),
         slots: Vec::new(),
         has_auto_save: false,
@@ -193,20 +217,59 @@ impl App {
 
     fn set_game_dir(&mut self, path: PathBuf, persist: bool) {
         let status = storage::validate_game_dir(&path);
-        self.chapters = if status.is_valid() {
-            SteamAssetSource::open(&path)
-                .map(|src| storage::available_chapters(&src))
-                .unwrap_or_default()
-        } else {
-            Vec::new()
-        };
-        if status.is_valid() {
+        if status.is_valid()
+            && let Ok(src) = SteamAssetSource::open(&path)
+        {
+            let src = Arc::new(src);
+            self.chapters = storage::available_chapters(&src);
+            self.launcher_source = Some(src);
+            self.reload_launcher_artwork();
             self.config.game_dir = Some(path);
             if persist {
                 self.save_config_quiet();
             }
+        } else {
+            self.chapters = Vec::new();
+            self.launcher_source = None;
+            self.reload_launcher_artwork();
         }
         self.dir_status = status;
+    }
+
+    fn reload_launcher_artwork(&mut self) {
+        if let Some(src) = &self.launcher_source {
+            let bg_id = ["title_bg1.cbg", "title_bg2.cbg"]
+                .into_iter()
+                .map(AssetId::new)
+                .find(|id| src.exists(id));
+            if let Some(bg_id) = bg_id {
+                self.launcher_bg_img = src.load_image(&bg_id).ok();
+                self.launcher_scene = scene_for_bg(bg_id);
+            } else {
+                self.launcher_bg_img = self
+                    .launcher_fallback
+                    .load_image(&AssetId::new("bg/starry_mansion"))
+                    .ok();
+                self.launcher_scene = fallback_launcher_scene();
+            }
+            let suffix = self.config.language.hunex_suffix();
+            let logo_candidates = [
+                format!("title_titlelogo_{suffix}.cbg"),
+                "title_titlelogo_ja.cbg".to_string(),
+            ];
+            self.launcher_logo_img = logo_candidates
+                .into_iter()
+                .map(AssetId::new)
+                .find_map(|id| src.load_image(&id).ok());
+        } else {
+            self.launcher_bg_img = self
+                .launcher_fallback
+                .load_image(&AssetId::new("bg/starry_mansion"))
+                .ok();
+            self.launcher_logo_img = None;
+            self.launcher_scene = fallback_launcher_scene();
+        }
+        self.artwork_dirty = true;
     }
 
     fn apply_volumes_to(&self, media: &MediaPlayer) {
@@ -409,6 +472,11 @@ impl App {
             r.clear_video_frame();
         }
         self.refresh_saves();
+        if self.launcher_source.is_none()
+            && let Some(dir) = self.config.game_dir.clone()
+        {
+            self.set_game_dir(dir, false);
+        }
         self.status_message = None;
         self.update_window_title("open-mahoyo");
     }
@@ -436,6 +504,9 @@ impl App {
         self.ui.warm_up(lang);
         if let Some(gui) = &mut self.gui {
             gui.set_language(lang);
+        }
+        if self.play.is_none() {
+            self.reload_launcher_artwork();
         }
         if let Some(play) = self.play.as_mut() {
             play.auto_save_dirty = true;
@@ -535,6 +606,10 @@ impl App {
                     self.save_config_quiet();
                 }
                 GuiAction::SetFullscreen(fs) => self.apply_fullscreen(fs),
+                GuiAction::SetLauncherStyle(style) => {
+                    self.config.launcher_style = style;
+                    self.save_config_quiet();
+                }
                 GuiAction::ResumeGame => {
                     if let Some(play) = self.play.as_mut() {
                         play.pause_open = false;
@@ -814,6 +889,13 @@ impl App {
         let (Some(window), Some(gui)) = (self.window.clone(), self.gui.as_mut()) else {
             return;
         };
+        if self.artwork_dirty {
+            gui.set_artwork(
+                self.launcher_bg_img.as_ref(),
+                self.launcher_logo_img.as_ref(),
+            );
+            self.artwork_dirty = false;
+        }
         let model = LauncherModel {
             config: &self.config,
             dir_status: &self.dir_status,
@@ -833,12 +915,28 @@ impl App {
         let Some(renderer) = self.renderer.as_mut() else {
             return;
         };
-        let status = renderer.render_clear_with_overlay(
-            LAUNCHER_CLEAR,
-            |device, queue, encoder, view, _fmt, w, h| {
-                gui.render(device, queue, encoder, view, w, h, ppp, output);
-            },
-        );
+        let status = match self.config.launcher_style {
+            LauncherStyle::Title => {
+                renderer.set_overlay_visible(false);
+                let assets: &dyn AssetSource = match &self.launcher_source {
+                    Some(src) => src.as_ref(),
+                    None => self.launcher_fallback.as_ref(),
+                };
+                renderer.render_with_overlay(
+                    &self.launcher_scene,
+                    assets,
+                    |device, queue, encoder, view, _fmt, w, h| {
+                        gui.render(device, queue, encoder, view, w, h, ppp, output);
+                    },
+                )
+            }
+            LauncherStyle::Desktop => renderer.render_clear_with_overlay(
+                DESKTOP_CLEAR,
+                |device, queue, encoder, view, _fmt, w, h| {
+                    gui.render(device, queue, encoder, view, w, h, ppp, output);
+                },
+            ),
+        };
         match status {
             Ok(FrameStatus::Presented | FrameStatus::Skipped) => self.frames += 1,
             Err(err) => {
@@ -853,15 +951,16 @@ impl App {
         {
             let info = renderer.adapter_info();
             println!(
-                "smoke ok: {} frames on {} ({:?}), mode launcher",
-                self.frames, info.name, info.backend
+                "smoke ok: {} frames on {} ({:?}), mode launcher ({:?})",
+                self.frames, info.name, info.backend, self.config.launcher_style
             );
             event_loop.exit();
             return;
         }
 
+        let had_actions = !actions.is_empty();
         self.handle_gui_actions(actions, event_loop);
-        if wants_repaint || self.play.is_some() || self.opts.smoke_frames.is_some() {
+        if wants_repaint || had_actions || self.play.is_some() || self.opts.smoke_frames.is_some() {
             window.request_redraw();
         }
     }
@@ -965,6 +1064,7 @@ impl App {
         let Some(renderer) = self.renderer.as_mut() else {
             return;
         };
+        renderer.set_overlay_visible(true);
         if playing_movie {
             if let Some(video_frame) = play.media.take_video_frame() {
                 renderer.update_video_frame(&video_frame);
@@ -1318,6 +1418,33 @@ impl ApplicationHandler for App {
         // never returning from `EventLoop::run_app`.
         self.auto_save_on_exit();
     }
+}
+
+fn scene_for_bg(texture: AssetId) -> SceneSnapshot {
+    SceneSnapshot {
+        script_name: String::new(),
+        pc: 0,
+        clear_color: LAUNCHER_CLEAR,
+        layers: vec![Layer {
+            id: LayerId(0),
+            texture,
+            z: 0,
+            transform: Transform2D::default(),
+            opacity: 1.0,
+            tint: ColorRgba::WHITE,
+            blend: BlendMode::Normal,
+            visible: true,
+            uv_rect: None,
+        }],
+        dialogue: None,
+        choices: Vec::new(),
+        fade_overlay: ColorRgba::TRANSPARENT,
+        active_movie: None,
+    }
+}
+
+fn fallback_launcher_scene() -> SceneSnapshot {
+    scene_for_bg(AssetId::new("bg/starry_mansion"))
 }
 
 /// Platform-standard save path helper (re-exported for tests).

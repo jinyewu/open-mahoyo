@@ -1,11 +1,12 @@
 //! Minimal cross-platform GUI for `open-mahoyo` (built on `egui 0.31`).
 //!
 //! Plain, understated dark UI: full-bleed local title artwork with a clean text menu on the
-//! left, an optional right-side panel for saves/chapters/settings, and a tight auto-sized
-//! `Esc` pause menu in-game.
+//! left, an optional right-side docked sheet for saves/chapters/settings, a tight auto-sized
+//! `Esc` pause menu in-game, and full keyboard navigation + customizable keybindings.
 
 use crate::state::{
-    AppConfig, GameDirStatus, GuiAction, LauncherModel, NUM_SAVE_SLOTS, PauseModel, SaveSlotInfo,
+    AppConfig, BindableAction, GameDirStatus, GuiAction, KeyBindings, LauncherModel,
+    NUM_SAVE_SLOTS, PauseModel, SaveSlotInfo,
 };
 use egui::epaint::{Mesh, Vertex};
 use egui::{
@@ -30,6 +31,7 @@ const CARD: Color32 = Color32::from_rgb(27, 29, 35);
 const HOVER: Color32 = Color32::from_rgb(38, 41, 50);
 const ACTIVE: Color32 = Color32::from_rgb(48, 52, 64);
 const BORDER: Color32 = Color32::from_rgb(46, 48, 56);
+const FOCUS_BORDER: Color32 = Color32::from_rgb(142, 148, 166);
 const DIVIDER: Color32 = Color32::from_rgb(36, 38, 46);
 const TEXT: Color32 = Color32::from_rgb(236, 238, 242);
 const SUB: Color32 = Color32::from_rgb(156, 160, 172);
@@ -47,6 +49,20 @@ const LANGUAGES: [(Language, &str); 4] = [
     (Language::En, "EN"),
 ];
 
+const VOLUME_STEP: f32 = 0.05;
+const SETTINGS_CORE_ROWS: usize = 5;
+
+/// Semantic keyboard navigation input routed to the active GUI view.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NavKey {
+    Up,
+    Down,
+    Left,
+    Right,
+    Confirm,
+    Back,
+}
+
 /// Active panel of the Launcher (`Play` = clean title screen with no drawer open).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum LauncherTab {
@@ -57,14 +73,28 @@ pub enum LauncherTab {
     Settings,
 }
 
-/// Active view of the in-game `Esc` pause menu (`Menu` = compact 5-item vertical list).
+/// Active view of the in-game `Esc` pause menu (`Menu` = compact vertical list).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum PauseTab {
     #[default]
     Menu,
     Settings,
+    Keybindings,
     Save,
     Load,
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct GuiNav {
+    launcher_cursor: usize,
+    pause_cursor: usize,
+    chapter_cursor: usize,
+    slot_cursor: usize,
+    settings_cursor: usize,
+    keybind_cursor: usize,
+    capturing: Option<BindableAction>,
+    pending_keys: Vec<NavKey>,
+    scroll_to_cursor: bool,
 }
 
 type LoadedFont = (String, FontRole, Arc<FontData>);
@@ -76,6 +106,7 @@ pub struct GuiLayer {
     font_lang: Language,
     launcher_tab: LauncherTab,
     pause_tab: PauseTab,
+    nav: GuiNav,
     loaded_fonts: Vec<LoadedFont>,
     logo_tex: Option<TextureHandle>,
 }
@@ -107,6 +138,7 @@ impl GuiLayer {
             font_lang: language,
             launcher_tab: LauncherTab::default(),
             pause_tab: PauseTab::default(),
+            nav: GuiNav::default(),
             loaded_fonts,
             logo_tex: None,
         }
@@ -141,6 +173,25 @@ impl GuiLayer {
 
     pub fn reset_pause_tab(&mut self) {
         self.pause_tab = PauseTab::Menu;
+        self.nav.pause_cursor = 0;
+        self.nav.capturing = None;
+        self.nav.pending_keys.clear();
+    }
+
+    pub fn push_nav_key(&mut self, key: NavKey) {
+        self.nav.pending_keys.push(key);
+    }
+
+    pub fn is_capturing_keybind(&self) -> bool {
+        self.nav.capturing.is_some()
+    }
+
+    pub fn cancel_keybind_capture(&mut self) {
+        self.nav.capturing = None;
+    }
+
+    pub fn take_capturing_keybind(&mut self) -> Option<BindableAction> {
+        self.nav.capturing.take()
     }
 
     pub fn run_launcher(
@@ -152,10 +203,11 @@ impl GuiLayer {
         let raw = self.winit_state.take_egui_input(window);
         let mut actions = Vec::new();
         let tab = &mut self.launcher_tab;
+        let nav = &mut self.nav;
         let logo = self.logo_tex.as_ref();
         let output = self.ctx.run(raw, |ctx| {
             actions.clear();
-            draw_launcher_with_logo(ctx, model, tab, logo, &mut actions);
+            draw_launcher_with_logo(ctx, model, tab, nav, logo, &mut actions);
         });
         (self.finish(window, output), actions)
     }
@@ -169,9 +221,10 @@ impl GuiLayer {
         let raw = self.winit_state.take_egui_input(window);
         let mut actions = Vec::new();
         let tab = &mut self.pause_tab;
+        let nav = &mut self.nav;
         let output = self.ctx.run(raw, |ctx| {
             actions.clear();
-            draw_pause_ui(ctx, model, tab, &mut actions);
+            draw_pause_ui(ctx, model, tab, nav, &mut actions);
         });
         (self.finish(window, output), actions)
     }
@@ -240,26 +293,286 @@ pub(crate) fn draw_launcher_ui(
     ctx: &Context,
     model: &LauncherModel<'_>,
     tab: &mut LauncherTab,
+    nav: &mut GuiNav,
     actions: &mut Vec<GuiAction>,
 ) {
-    draw_launcher_with_logo(ctx, model, tab, None, actions);
+    draw_launcher_with_logo(ctx, model, tab, nav, None, actions);
+}
+
+// =============================================================================================
+// Keyboard Navigation Helpers
+// =============================================================================================
+
+fn step_enabled(cursor: &mut usize, enabled: &[bool], delta: isize) {
+    let len = enabled.len();
+    if len == 0 || !enabled.iter().any(|&e| e) {
+        return;
+    }
+    let mut idx = (*cursor).min(len - 1);
+    for _ in 0..len {
+        idx = (idx as isize + delta).rem_euclid(len as isize) as usize;
+        if enabled[idx] {
+            *cursor = idx;
+            return;
+        }
+    }
+}
+
+fn step_wrap(cursor: &mut usize, len: usize, delta: isize) {
+    if len == 0 {
+        *cursor = 0;
+        return;
+    }
+    let cur = (*cursor).min(len - 1) as isize;
+    *cursor = (cur + delta).rem_euclid(len as isize) as usize;
+}
+
+fn move_slot_cursor(cursor: &mut usize, key: NavKey) {
+    let cur = (*cursor).min(NUM_SAVE_SLOTS.saturating_sub(1));
+    let row = cur / 2;
+    let col = cur % 2;
+    let rows = NUM_SAVE_SLOTS.div_ceil(2);
+    *cursor = match key {
+        NavKey::Up => ((row + rows - 1) % rows) * 2 + col,
+        NavKey::Down => ((row + 1) % rows) * 2 + col,
+        NavKey::Left | NavKey::Right => row * 2 + (1 - col),
+        NavKey::Confirm | NavKey::Back => cur,
+    }
+    .min(NUM_SAVE_SLOTS - 1);
+}
+
+fn step_language(current: Language, delta: isize) -> Language {
+    let idx = LANGUAGES
+        .iter()
+        .position(|(l, _)| *l == current)
+        .unwrap_or(0);
+    let next = (idx as isize + delta).rem_euclid(LANGUAGES.len() as isize) as usize;
+    LANGUAGES[next].0
+}
+
+fn apply_settings_nav_key(
+    row: usize,
+    key: NavKey,
+    config: &AppConfig,
+    include_keybindings: bool,
+    capturing: &mut Option<BindableAction>,
+    actions: &mut Vec<GuiAction>,
+) {
+    let kb_start = SETTINGS_CORE_ROWS;
+    let kb_end = kb_start + BindableAction::ALL.len();
+    match (row, key) {
+        (0, NavKey::Left) => {
+            actions.push(GuiAction::SetLanguage(step_language(config.language, -1)));
+        }
+        (0, NavKey::Right | NavKey::Confirm) => {
+            actions.push(GuiAction::SetLanguage(step_language(config.language, 1)));
+        }
+        (1, NavKey::Left | NavKey::Right) => {
+            let d = if key == NavKey::Right {
+                VOLUME_STEP
+            } else {
+                -VOLUME_STEP
+            };
+            let bgm = ((config.bgm_volume + d) * 20.0).round() / 20.0;
+            actions.push(GuiAction::SetVolumes {
+                bgm: bgm.clamp(0.0, 1.0),
+                se: config.se_volume,
+                voice: config.voice_volume,
+            });
+        }
+        (2, NavKey::Left | NavKey::Right) => {
+            let d = if key == NavKey::Right {
+                VOLUME_STEP
+            } else {
+                -VOLUME_STEP
+            };
+            let se = ((config.se_volume + d) * 20.0).round() / 20.0;
+            actions.push(GuiAction::SetVolumes {
+                bgm: config.bgm_volume,
+                se: se.clamp(0.0, 1.0),
+                voice: config.voice_volume,
+            });
+        }
+        (3, NavKey::Left | NavKey::Right) => {
+            let d = if key == NavKey::Right {
+                VOLUME_STEP
+            } else {
+                -VOLUME_STEP
+            };
+            let voice = ((config.voice_volume + d) * 20.0).round() / 20.0;
+            actions.push(GuiAction::SetVolumes {
+                bgm: config.bgm_volume,
+                se: config.se_volume,
+                voice: voice.clamp(0.0, 1.0),
+            });
+        }
+        (4, NavKey::Left | NavKey::Right | NavKey::Confirm) => {
+            actions.push(GuiAction::SetFullscreen(!config.fullscreen));
+        }
+        (r, NavKey::Confirm) if include_keybindings && (kb_start..kb_end).contains(&r) => {
+            *capturing = Some(BindableAction::ALL[r - kb_start]);
+        }
+        (r, NavKey::Confirm) if include_keybindings && r == kb_end => {
+            actions.push(GuiAction::ResetKeyBindings);
+        }
+        _ => {}
+    }
 }
 
 // =============================================================================================
 // Launcher (Title background + plain vertical menu + optional right panel)
 // =============================================================================================
 
+#[derive(Clone, Copy)]
+enum LauncherEntry {
+    Continue,
+    NewGame,
+    Saves,
+    Chapters,
+    Settings,
+    Quit,
+}
+
 fn draw_launcher_with_logo(
     ctx: &Context,
     model: &LauncherModel<'_>,
     tab: &mut LauncherTab,
+    nav: &mut GuiNav,
     logo_tex: Option<&TextureHandle>,
     actions: &mut Vec<GuiAction>,
 ) {
     let s = strings(model.config.language);
     let screen = ctx.screen_rect();
-    let bg = ctx.layer_painter(egui::LayerId::background());
+    let pointer_moved = ctx.input(|i| i.pointer.delta().length_sq() > 0.0);
+    let valid = model.dir_status.is_valid();
+    let can_continue = model.has_auto_save && valid;
 
+    let mut entries = Vec::with_capacity(6);
+    if can_continue {
+        entries.push((LauncherEntry::Continue, true));
+    }
+    entries.push((LauncherEntry::NewGame, valid));
+    entries.push((LauncherEntry::Saves, true));
+    entries.push((LauncherEntry::Chapters, valid));
+    entries.push((LauncherEntry::Settings, true));
+    entries.push((LauncherEntry::Quit, true));
+    let enabled_flags: Vec<bool> = entries.iter().map(|(_, e)| *e).collect();
+    if nav.launcher_cursor >= entries.len() || !enabled_flags[nav.launcher_cursor] {
+        nav.launcher_cursor = enabled_flags.iter().position(|&e| e).unwrap_or(0);
+    }
+
+    // Consume queued keyboard navigation before painting this frame.
+    let pending = std::mem::take(&mut nav.pending_keys);
+    for key in pending {
+        let show_panel = *tab != LauncherTab::Play || !valid;
+        if !show_panel {
+            match key {
+                NavKey::Up => step_enabled(&mut nav.launcher_cursor, &enabled_flags, -1),
+                NavKey::Down => step_enabled(&mut nav.launcher_cursor, &enabled_flags, 1),
+                NavKey::Confirm => {
+                    if let Some(&(entry, true)) = entries.get(nav.launcher_cursor) {
+                        match entry {
+                            LauncherEntry::Continue => actions.push(GuiAction::ContinueAutoSave),
+                            LauncherEntry::NewGame => actions.push(GuiAction::StartNewGame),
+                            LauncherEntry::Saves => {
+                                *tab = LauncherTab::Saves;
+                                nav.slot_cursor = 0;
+                            }
+                            LauncherEntry::Chapters => {
+                                *tab = LauncherTab::Chapters;
+                                nav.chapter_cursor = 0;
+                                nav.scroll_to_cursor = true;
+                            }
+                            LauncherEntry::Settings => {
+                                *tab = LauncherTab::Settings;
+                                nav.settings_cursor = 0;
+                                nav.scroll_to_cursor = true;
+                            }
+                            LauncherEntry::Quit => actions.push(GuiAction::Quit),
+                        }
+                    }
+                }
+                NavKey::Left | NavKey::Right | NavKey::Back => {}
+            }
+        } else {
+            let panel_tab = if *tab == LauncherTab::Play {
+                LauncherTab::Settings
+            } else {
+                *tab
+            };
+            if key == NavKey::Back {
+                if valid {
+                    *tab = LauncherTab::Play;
+                }
+                continue;
+            }
+            match panel_tab {
+                LauncherTab::Chapters => {
+                    let count = model.chapters.len();
+                    if count > 0 {
+                        match key {
+                            NavKey::Up => {
+                                step_wrap(&mut nav.chapter_cursor, count, -1);
+                                nav.scroll_to_cursor = true;
+                            }
+                            NavKey::Down => {
+                                step_wrap(&mut nav.chapter_cursor, count, 1);
+                                nav.scroll_to_cursor = true;
+                            }
+                            NavKey::Confirm if valid => {
+                                if let Some(ch) = model.chapters.get(nav.chapter_cursor) {
+                                    actions.push(GuiAction::StartChapter(ch.script.to_owned()));
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                LauncherTab::Saves => match key {
+                    NavKey::Up | NavKey::Down | NavKey::Left | NavKey::Right => {
+                        move_slot_cursor(&mut nav.slot_cursor, key);
+                    }
+                    NavKey::Confirm if valid => {
+                        if model
+                            .slots
+                            .get(nav.slot_cursor)
+                            .and_then(|o| o.as_ref())
+                            .is_some()
+                        {
+                            actions.push(GuiAction::LoadSlot(nav.slot_cursor + 1));
+                        }
+                    }
+                    NavKey::Back | NavKey::Confirm => {}
+                },
+                LauncherTab::Settings | LauncherTab::Play => {
+                    let total_rows = SETTINGS_CORE_ROWS + BindableAction::ALL.len() + 1;
+                    match key {
+                        NavKey::Up => {
+                            step_wrap(&mut nav.settings_cursor, total_rows, -1);
+                            nav.scroll_to_cursor = true;
+                        }
+                        NavKey::Down => {
+                            step_wrap(&mut nav.settings_cursor, total_rows, 1);
+                            nav.scroll_to_cursor = true;
+                        }
+                        NavKey::Left | NavKey::Right | NavKey::Confirm => {
+                            apply_settings_nav_key(
+                                nav.settings_cursor,
+                                key,
+                                model.config,
+                                true,
+                                &mut nav.capturing,
+                                actions,
+                            );
+                        }
+                        NavKey::Back => {}
+                    }
+                }
+            }
+        }
+    }
+
+    let bg = ctx.layer_painter(egui::LayerId::background());
     // Gentle left dark gradient so plain white text stays readable over any background CG.
     paint_horizontal_scrim(
         &bg,
@@ -283,8 +596,7 @@ fn draw_launcher_with_logo(
         Color32::from_rgba_unmultiplied(8, 10, 14, 210),
     );
 
-    let valid = model.dir_status.is_valid();
-    let can_continue = model.has_auto_save && valid;
+    let show_panel = *tab != LauncherTab::Play || !valid;
 
     egui::Area::new(Id::new("launcher_menu"))
         .fixed_pos(pos2(screen.left() + 64.0, screen.top() + 72.0))
@@ -300,48 +612,59 @@ fn draw_launcher_with_logo(
                 ui.add_space(28.0);
             }
 
-            if can_continue {
-                let sub = model.auto_save_hint.map(|i| i.chapter_label.as_str());
-                if title_item(ui, s.continue_, sub, false, true).clicked() {
-                    actions.push(GuiAction::ContinueAutoSave);
+            for (idx, &(entry, enabled)) in entries.iter().enumerate() {
+                if matches!(entry, LauncherEntry::Quit) {
+                    ui.add_space(6.0);
                 }
-            }
-            if title_item(ui, s.new_game, None, false, valid).clicked() {
-                actions.push(GuiAction::StartNewGame);
-            }
-            if title_item(ui, s.tab_saves, None, *tab == LauncherTab::Saves, true).clicked() {
-                *tab = toggle_tab(*tab, LauncherTab::Saves);
-            }
-            if title_item(
-                ui,
-                s.tab_chapters,
-                None,
-                *tab == LauncherTab::Chapters,
-                valid,
-            )
-            .clicked()
-            {
-                *tab = toggle_tab(*tab, LauncherTab::Chapters);
-            }
-            if title_item(
-                ui,
-                s.tab_settings,
-                None,
-                *tab == LauncherTab::Settings,
-                true,
-            )
-            .clicked()
-            {
-                *tab = toggle_tab(*tab, LauncherTab::Settings);
-            }
-            ui.add_space(6.0);
-            if title_item(ui, s.quit, None, false, true).clicked() {
-                actions.push(GuiAction::Quit);
+                let (label, sub, is_open_tab) = match entry {
+                    LauncherEntry::Continue => (
+                        s.continue_,
+                        model.auto_save_hint.map(|i| i.chapter_label.as_str()),
+                        false,
+                    ),
+                    LauncherEntry::NewGame => (s.new_game, None, false),
+                    LauncherEntry::Saves => (s.tab_saves, None, *tab == LauncherTab::Saves),
+                    LauncherEntry::Chapters => {
+                        (s.tab_chapters, None, *tab == LauncherTab::Chapters)
+                    }
+                    LauncherEntry::Settings => {
+                        (s.tab_settings, None, *tab == LauncherTab::Settings)
+                    }
+                    LauncherEntry::Quit => (s.quit, None, false),
+                };
+                let highlighted = if show_panel {
+                    is_open_tab
+                } else {
+                    idx == nav.launcher_cursor
+                };
+                let resp = title_item(ui, label, sub, highlighted, enabled);
+                if enabled && resp.hovered() && pointer_moved {
+                    nav.launcher_cursor = idx;
+                }
+                if resp.clicked() {
+                    nav.launcher_cursor = idx;
+                    match entry {
+                        LauncherEntry::Continue => actions.push(GuiAction::ContinueAutoSave),
+                        LauncherEntry::NewGame => actions.push(GuiAction::StartNewGame),
+                        LauncherEntry::Saves => {
+                            *tab = toggle_tab(*tab, LauncherTab::Saves);
+                            nav.slot_cursor = 0;
+                        }
+                        LauncherEntry::Chapters => {
+                            *tab = toggle_tab(*tab, LauncherTab::Chapters);
+                            nav.chapter_cursor = 0;
+                        }
+                        LauncherEntry::Settings => {
+                            *tab = toggle_tab(*tab, LauncherTab::Settings);
+                            nav.settings_cursor = 0;
+                        }
+                        LauncherEntry::Quit => actions.push(GuiAction::Quit),
+                    }
+                }
             }
         });
 
     // Full-height docked translucent right sheet (blends smoothly instead of a jarring black sticker).
-    let show_panel = *tab != LauncherTab::Play || !valid;
     if show_panel {
         let panel_tab = if *tab == LauncherTab::Play {
             LauncherTab::Settings
@@ -380,7 +703,7 @@ fn draw_launcher_with_logo(
                         pos2(r.left(), screen.top()),
                         pos2(r.left(), screen.bottom()),
                     ],
-                    Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 22)),
+                    Stroke::new(1.0_f32, Color32::from_rgb(38, 40, 48)),
                 );
 
                 ui.horizontal(|ui| {
@@ -400,16 +723,78 @@ fn draw_launcher_with_logo(
                 hairline(ui);
                 ui.add_space(16.0);
 
+                let avail_h = ui.available_height().max(200.0);
                 match panel_tab {
                     LauncherTab::Settings | LauncherTab::Play => {
-                        dir_section(ui, model.dir_status, s, actions);
-                        ui.add_space(18.0);
-                        hairline(ui);
-                        ui.add_space(16.0);
-                        settings_rows(ui, model.config, s, actions);
+                        let scroll_target = std::mem::take(&mut nav.scroll_to_cursor);
+                        egui::ScrollArea::vertical()
+                            .id_salt("launcher_settings")
+                            .min_scrolled_height(avail_h)
+                            .max_height(avail_h)
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                dir_section(ui, model.dir_status, s, actions);
+                                ui.add_space(16.0);
+                                hairline(ui);
+                                ui.add_space(14.0);
+                                settings_rows(
+                                    ui,
+                                    model.config,
+                                    Some(&mut nav.settings_cursor),
+                                    pointer_moved,
+                                    scroll_target,
+                                    s,
+                                    actions,
+                                );
+                                ui.add_space(16.0);
+                                hairline(ui);
+                                ui.add_space(14.0);
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new(s.tab_keybindings)
+                                            .size(13.5)
+                                            .color(TEXT)
+                                            .strong(),
+                                    );
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        let reset_row =
+                                            SETTINGS_CORE_ROWS + BindableAction::ALL.len();
+                                        let focused = nav.settings_cursor == reset_row;
+                                        let resp = text_link(
+                                            ui,
+                                            s.reset_defaults,
+                                            if focused { Color32::WHITE } else { SUB },
+                                        );
+                                        if focused && scroll_target {
+                                            ui.scroll_to_rect(resp.rect.expand(12.0), None);
+                                        }
+                                        if resp.hovered() && pointer_moved {
+                                            nav.settings_cursor = reset_row;
+                                        }
+                                        if resp.clicked() {
+                                            nav.capturing = None;
+                                            actions.push(GuiAction::ResetKeyBindings);
+                                        }
+                                    });
+                                });
+                                ui.add_space(8.0);
+                                keybindings_rows(
+                                    ui,
+                                    &model.config.keybindings,
+                                    SETTINGS_CORE_ROWS,
+                                    &mut nav.settings_cursor,
+                                    &mut nav.capturing,
+                                    pointer_moved,
+                                    scroll_target,
+                                    s,
+                                );
+                            });
                     }
                     LauncherTab::Chapters => {
-                        let avail_h = ui.available_height().max(200.0);
+                        let scroll_target = std::mem::take(&mut nav.scroll_to_cursor);
+                        if nav.chapter_cursor >= model.chapters.len() {
+                            nav.chapter_cursor = 0;
+                        }
                         egui::ScrollArea::vertical()
                             .id_salt("launcher_chapters")
                             .min_scrolled_height(avail_h)
@@ -419,15 +804,23 @@ fn draw_launcher_with_logo(
                                 if model.chapters.is_empty() {
                                     ui.label(RichText::new(s.no_chapters).size(13.0).color(MUTED));
                                 } else {
-                                    for ch in model.chapters {
-                                        if chapter_row(
+                                    for (idx, ch) in model.chapters.iter().enumerate() {
+                                        let focused = idx == nav.chapter_cursor;
+                                        let resp = chapter_row(
                                             ui,
                                             ch.label(model.config.language),
                                             ch.script,
+                                            focused,
                                             valid,
-                                        )
-                                        .clicked()
-                                        {
+                                        );
+                                        if focused && scroll_target {
+                                            ui.scroll_to_rect(resp.rect.expand(12.0), None);
+                                        }
+                                        if resp.hovered() && pointer_moved {
+                                            nav.chapter_cursor = idx;
+                                        }
+                                        if resp.clicked() {
+                                            nav.chapter_cursor = idx;
                                             actions.push(GuiAction::StartChapter(
                                                 ch.script.to_owned(),
                                             ));
@@ -437,14 +830,22 @@ fn draw_launcher_with_logo(
                             });
                     }
                     LauncherTab::Saves => {
-                        let avail_h = ui.available_height().max(200.0);
                         egui::ScrollArea::vertical()
                             .id_salt("launcher_saves")
                             .min_scrolled_height(avail_h)
                             .max_height(avail_h)
                             .auto_shrink([false, false])
                             .show(ui, |ui| {
-                                slot_grid(ui, model.slots, SlotMode::Load, valid, s, actions);
+                                slot_grid(
+                                    ui,
+                                    model.slots,
+                                    SlotMode::Load,
+                                    valid,
+                                    &mut nav.slot_cursor,
+                                    pointer_moved,
+                                    s,
+                                    actions,
+                                );
                             });
                     }
                 }
@@ -505,7 +906,7 @@ fn title_item(
         Sense::hover()
     };
     let (rect, resp) = ui.allocate_exact_size(vec2(240.0, h), sense);
-    let hot = enabled && (resp.hovered() || active);
+    let hot = enabled && active;
 
     if ui.is_rect_visible(rect) {
         let p = ui.painter();
@@ -520,7 +921,7 @@ fn title_item(
         } else if hot {
             Color32::WHITE
         } else {
-            TEXT.gamma_multiply(0.88)
+            TEXT.gamma_multiply(0.84)
         };
         let y = if sub.is_some() {
             rect.top() + 17.0
@@ -557,14 +958,124 @@ fn title_item(
 // In-game Esc Pause Menu (tight, auto-sized, zero dead space)
 // =============================================================================================
 
+#[derive(Clone, Copy)]
+enum PauseEntry {
+    Resume,
+    Save,
+    Load,
+    Settings,
+    Keybindings,
+    ReturnToLauncher,
+    Quit,
+}
+
 pub(crate) fn draw_pause_ui(
     ctx: &Context,
     model: &PauseModel<'_>,
     tab: &mut PauseTab,
+    nav: &mut GuiNav,
     actions: &mut Vec<GuiAction>,
 ) {
     let s = strings(model.config.language);
     let screen = ctx.screen_rect();
+    let pointer_moved = ctx.input(|i| i.pointer.delta().length_sq() > 0.0);
+
+    let mut entries = Vec::with_capacity(7);
+    entries.push(PauseEntry::Resume);
+    if !model.is_demo {
+        entries.push(PauseEntry::Save);
+        entries.push(PauseEntry::Load);
+    }
+    entries.push(PauseEntry::Settings);
+    entries.push(PauseEntry::Keybindings);
+    entries.push(PauseEntry::ReturnToLauncher);
+    entries.push(PauseEntry::Quit);
+    if nav.pause_cursor >= entries.len() {
+        nav.pause_cursor = 0;
+    }
+
+    let pending = std::mem::take(&mut nav.pending_keys);
+    for key in pending {
+        match *tab {
+            PauseTab::Menu => match key {
+                NavKey::Up => step_wrap(&mut nav.pause_cursor, entries.len(), -1),
+                NavKey::Down => step_wrap(&mut nav.pause_cursor, entries.len(), 1),
+                NavKey::Back => actions.push(GuiAction::ResumeGame),
+                NavKey::Confirm => match entries[nav.pause_cursor] {
+                    PauseEntry::Resume => actions.push(GuiAction::ResumeGame),
+                    PauseEntry::Save => {
+                        *tab = PauseTab::Save;
+                        nav.slot_cursor = 0;
+                    }
+                    PauseEntry::Load => {
+                        *tab = PauseTab::Load;
+                        nav.slot_cursor = 0;
+                    }
+                    PauseEntry::Settings => {
+                        *tab = PauseTab::Settings;
+                        nav.settings_cursor = 0;
+                    }
+                    PauseEntry::Keybindings => {
+                        *tab = PauseTab::Keybindings;
+                        nav.keybind_cursor = 0;
+                    }
+                    PauseEntry::ReturnToLauncher => actions.push(GuiAction::ReturnToLauncher),
+                    PauseEntry::Quit => actions.push(GuiAction::Quit),
+                },
+                NavKey::Left | NavKey::Right => {}
+            },
+            PauseTab::Settings => match key {
+                NavKey::Back => *tab = PauseTab::Menu,
+                NavKey::Up => step_wrap(&mut nav.settings_cursor, SETTINGS_CORE_ROWS, -1),
+                NavKey::Down => step_wrap(&mut nav.settings_cursor, SETTINGS_CORE_ROWS, 1),
+                NavKey::Left | NavKey::Right | NavKey::Confirm => {
+                    apply_settings_nav_key(
+                        nav.settings_cursor,
+                        key,
+                        model.config,
+                        false,
+                        &mut nav.capturing,
+                        actions,
+                    );
+                }
+            },
+            PauseTab::Keybindings => {
+                let total = BindableAction::ALL.len() + 1;
+                match key {
+                    NavKey::Back => *tab = PauseTab::Menu,
+                    NavKey::Up => step_wrap(&mut nav.keybind_cursor, total, -1),
+                    NavKey::Down => step_wrap(&mut nav.keybind_cursor, total, 1),
+                    NavKey::Confirm => {
+                        if let Some(&action) = BindableAction::ALL.get(nav.keybind_cursor) {
+                            nav.capturing = Some(action);
+                        } else {
+                            actions.push(GuiAction::ResetKeyBindings);
+                        }
+                    }
+                    NavKey::Left | NavKey::Right => {}
+                }
+            }
+            PauseTab::Save | PauseTab::Load => match key {
+                NavKey::Back => *tab = PauseTab::Menu,
+                NavKey::Up | NavKey::Down | NavKey::Left | NavKey::Right => {
+                    move_slot_cursor(&mut nav.slot_cursor, key);
+                }
+                NavKey::Confirm => {
+                    let slot = nav.slot_cursor + 1;
+                    if *tab == PauseTab::Save {
+                        actions.push(GuiAction::SaveSlot(slot));
+                    } else if model
+                        .slots
+                        .get(nav.slot_cursor)
+                        .and_then(|o| o.as_ref())
+                        .is_some()
+                    {
+                        actions.push(GuiAction::LoadSlot(slot));
+                    }
+                }
+            },
+        }
+    }
 
     // Soft translucent scrim keeping the paused scene visible underneath.
     egui::Area::new(Id::new("pause_backdrop"))
@@ -583,35 +1094,117 @@ pub(crate) fn draw_pause_ui(
             panel_frame().show(ui, |ui| match *tab {
                 PauseTab::Menu => {
                     ui.set_width(216.0);
-                    if menu_row(ui, s.resume, true, true).clicked() {
-                        actions.push(GuiAction::ResumeGame);
-                    }
-                    ui.add_space(4.0);
-                    if !model.is_demo {
-                        if menu_row(ui, s.save_progress, false, true).clicked() {
-                            *tab = PauseTab::Save;
+                    for (idx, &entry) in entries.iter().enumerate() {
+                        if matches!(entry, PauseEntry::ReturnToLauncher) {
+                            ui.add_space(6.0);
+                            hairline(ui);
+                            ui.add_space(6.0);
                         }
-                        if menu_row(ui, s.tab_saves, false, true).clicked() {
-                            *tab = PauseTab::Load;
+                        let label = match entry {
+                            PauseEntry::Resume => s.resume,
+                            PauseEntry::Save => s.save_progress,
+                            PauseEntry::Load => s.tab_saves,
+                            PauseEntry::Settings => s.tab_settings,
+                            PauseEntry::Keybindings => s.tab_keybindings,
+                            PauseEntry::ReturnToLauncher => s.return_launcher,
+                            PauseEntry::Quit => s.quit,
+                        };
+                        let selected = idx == nav.pause_cursor;
+                        let resp = menu_row(ui, label, selected, true);
+                        if resp.hovered() && pointer_moved {
+                            nav.pause_cursor = idx;
                         }
-                    }
-                    if menu_row(ui, s.tab_settings, false, true).clicked() {
-                        *tab = PauseTab::Settings;
-                    }
-                    ui.add_space(6.0);
-                    hairline(ui);
-                    ui.add_space(6.0);
-                    if menu_row(ui, s.return_launcher, false, true).clicked() {
-                        actions.push(GuiAction::ReturnToLauncher);
-                    }
-                    if menu_row(ui, s.quit, false, true).clicked() {
-                        actions.push(GuiAction::Quit);
+                        if resp.clicked() {
+                            nav.pause_cursor = idx;
+                            match entry {
+                                PauseEntry::Resume => actions.push(GuiAction::ResumeGame),
+                                PauseEntry::Save => {
+                                    *tab = PauseTab::Save;
+                                    nav.slot_cursor = 0;
+                                }
+                                PauseEntry::Load => {
+                                    *tab = PauseTab::Load;
+                                    nav.slot_cursor = 0;
+                                }
+                                PauseEntry::Settings => {
+                                    *tab = PauseTab::Settings;
+                                    nav.settings_cursor = 0;
+                                }
+                                PauseEntry::Keybindings => {
+                                    *tab = PauseTab::Keybindings;
+                                    nav.keybind_cursor = 0;
+                                }
+                                PauseEntry::ReturnToLauncher => {
+                                    actions.push(GuiAction::ReturnToLauncher)
+                                }
+                                PauseEntry::Quit => actions.push(GuiAction::Quit),
+                            }
+                        }
+                        if matches!(entry, PauseEntry::Resume) {
+                            ui.add_space(4.0);
+                        }
                     }
                 }
                 PauseTab::Settings => {
                     ui.set_width(360.0);
                     subview_header(ui, s.tab_settings, s.back, tab);
-                    settings_rows(ui, model.config, s, actions);
+                    if nav.settings_cursor >= SETTINGS_CORE_ROWS {
+                        nav.settings_cursor = 0;
+                    }
+                    settings_rows(
+                        ui,
+                        model.config,
+                        Some(&mut nav.settings_cursor),
+                        pointer_moved,
+                        false,
+                        s,
+                        actions,
+                    );
+                }
+                PauseTab::Keybindings => {
+                    ui.set_width(360.0);
+                    ui.horizontal(|ui| {
+                        if text_link(ui, s.back, SUB).clicked() {
+                            nav.capturing = None;
+                            *tab = PauseTab::Menu;
+                        }
+                        ui.add_space(8.0);
+                        ui.label(
+                            RichText::new(s.tab_keybindings)
+                                .size(15.0)
+                                .color(TEXT)
+                                .strong(),
+                        );
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            let reset_idx = BindableAction::ALL.len();
+                            let focused = nav.keybind_cursor == reset_idx;
+                            let resp = text_link(
+                                ui,
+                                s.reset_defaults,
+                                if focused { Color32::WHITE } else { SUB },
+                            );
+                            if resp.hovered() && pointer_moved {
+                                nav.keybind_cursor = reset_idx;
+                            }
+                            if resp.clicked() {
+                                nav.capturing = None;
+                                actions.push(GuiAction::ResetKeyBindings);
+                            }
+                        });
+                    });
+                    ui.add_space(8.0);
+                    hairline(ui);
+                    ui.add_space(12.0);
+                    keybindings_rows(
+                        ui,
+                        &model.config.keybindings,
+                        0,
+                        &mut nav.keybind_cursor,
+                        &mut nav.capturing,
+                        pointer_moved,
+                        false,
+                        s,
+                    );
                 }
                 PauseTab::Save | PauseTab::Load => {
                     let is_save = *tab == PauseTab::Save;
@@ -645,6 +1238,8 @@ pub(crate) fn draw_pause_ui(
                                     SlotMode::Load
                                 },
                                 true,
+                                &mut nav.slot_cursor,
+                                pointer_moved,
                                 s,
                                 actions,
                             );
@@ -667,7 +1262,7 @@ fn subview_header(ui: &mut Ui, title: &str, back_label: &str, tab: &mut PauseTab
     ui.add_space(12.0);
 }
 
-fn menu_row(ui: &mut Ui, label: &str, primary: bool, enabled: bool) -> Response {
+fn menu_row(ui: &mut Ui, label: &str, selected: bool, enabled: bool) -> Response {
     let w = ui.available_width();
     let sense = if enabled {
         Sense::click()
@@ -677,27 +1272,15 @@ fn menu_row(ui: &mut Ui, label: &str, primary: bool, enabled: bool) -> Response 
     let (rect, resp) = ui.allocate_exact_size(vec2(w, 34.0), sense);
     if ui.is_rect_visible(rect) {
         let p = ui.painter();
-        let fill = if primary {
-            if resp.hovered() {
-                Color32::WHITE
-            } else {
-                PRIMARY_FILL
-            }
-        } else if resp.hovered() {
-            HOVER
+        let fill = if selected {
+            PRIMARY_FILL
         } else {
             Color32::TRANSPARENT
         };
         if fill != Color32::TRANSPARENT {
             p.rect_filled(rect, CornerRadius::same(6), fill);
         }
-        let color = if primary {
-            PRIMARY_INK
-        } else if resp.hovered() {
-            Color32::WHITE
-        } else {
-            TEXT
-        };
+        let color = if selected { PRIMARY_INK } else { TEXT };
         p.text(
             rect.center(),
             Align2::CENTER_CENTER,
@@ -723,11 +1306,14 @@ enum SlotMode {
     Load,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn slot_grid(
     ui: &mut Ui,
     slots: &[Option<SaveSlotInfo>],
     mode: SlotMode,
     can_load: bool,
+    cursor: &mut usize,
+    pointer_moved: bool,
     s: &Strings,
     actions: &mut Vec<GuiAction>,
 ) {
@@ -748,17 +1334,22 @@ fn slot_grid(
                 }
                 let slot = idx + 1;
                 let info = slots.get(idx).and_then(|o| o.as_ref());
-                slot_card(
+                let focused = idx == *cursor;
+                let hovered = slot_card(
                     ui,
                     col_w,
                     slot,
                     info,
                     mode,
                     can_load,
+                    focused,
                     &mut pending_del,
                     s,
                     actions,
                 );
+                if hovered && pointer_moved {
+                    *cursor = idx;
+                }
             }
         });
         ui.add_space(gap);
@@ -780,13 +1371,15 @@ fn slot_card(
     info: Option<&SaveSlotInfo>,
     mode: SlotMode,
     can_load: bool,
+    focused: bool,
     pending_del: &mut Option<usize>,
     s: &Strings,
     actions: &mut Vec<GuiAction>,
-) {
-    Frame::NONE
+) -> bool {
+    let stroke_color = if focused { FOCUS_BORDER } else { BORDER };
+    let resp = Frame::NONE
         .fill(CARD)
-        .stroke(Stroke::new(1.0_f32, BORDER))
+        .stroke(Stroke::new(1.0_f32, stroke_color))
         .corner_radius(CornerRadius::same(7))
         .inner_margin(Margin::same(10))
         .show(ui, |ui| {
@@ -867,10 +1460,12 @@ fn slot_card(
                     }
                 });
             });
-        });
+        })
+        .response;
+    resp.hovered()
 }
 
-fn chapter_row(ui: &mut Ui, label: &str, script: &str, enabled: bool) -> Response {
+fn chapter_row(ui: &mut Ui, label: &str, script: &str, focused: bool, enabled: bool) -> Response {
     let w = ui.available_width();
     let sense = if enabled {
         Sense::click()
@@ -878,17 +1473,27 @@ fn chapter_row(ui: &mut Ui, label: &str, script: &str, enabled: bool) -> Respons
         Sense::hover()
     };
     let (rect, resp) = ui.allocate_exact_size(vec2(w, 34.0), sense);
+    let hot = enabled && focused;
     if ui.is_rect_visible(rect) {
         let p = ui.painter();
-        if enabled && resp.hovered() {
+        if hot {
             p.rect_filled(rect, CornerRadius::same(6), HOVER);
+            let bar =
+                Rect::from_center_size(pos2(rect.left() + 2.0, rect.center().y), vec2(2.0, 16.0));
+            p.rect_filled(bar, CornerRadius::same(1), Color32::WHITE);
         }
         p.text(
-            rect.left_center() + vec2(10.0, 0.0),
+            rect.left_center() + vec2(12.0, 0.0),
             Align2::LEFT_CENTER,
             label,
             FontId::proportional(13.5),
-            if enabled { TEXT } else { MUTED },
+            if !enabled {
+                MUTED
+            } else if hot {
+                Color32::WHITE
+            } else {
+                TEXT
+            },
         );
         p.text(
             rect.right_center() - vec2(10.0, 0.0),
@@ -959,44 +1564,179 @@ fn dir_section(ui: &mut Ui, status: &GameDirStatus, s: &Strings, actions: &mut V
     });
 }
 
-fn settings_rows(ui: &mut Ui, config: &AppConfig, s: &Strings, actions: &mut Vec<GuiAction>) {
+fn settings_rows(
+    ui: &mut Ui,
+    config: &AppConfig,
+    mut cursor: Option<&mut usize>,
+    pointer_moved: bool,
+    scroll_target: bool,
+    s: &Strings,
+    actions: &mut Vec<GuiAction>,
+) {
     const LABEL_W: f32 = 56.0;
 
-    ui.horizontal(|ui| {
-        left_label(ui, LABEL_W, 24.0, s.language);
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            for &(lang, label) in LANGUAGES.iter().rev() {
-                if seg_button(ui, label, config.language == lang).clicked()
-                    && config.language != lang
-                {
-                    actions.push(GuiAction::SetLanguage(lang));
+    let mut run_row = |ui: &mut Ui, row_idx: usize, body: &mut dyn FnMut(&mut Ui)| {
+        let focused = cursor.as_deref() == Some(&row_idx);
+        let resp = focused_row_frame(ui, focused, body);
+        if focused && scroll_target {
+            ui.scroll_to_rect(resp.rect.expand(12.0), None);
+        }
+        if resp.hovered()
+            && pointer_moved
+            && let Some(c) = cursor.as_deref_mut()
+        {
+            *c = row_idx;
+        }
+    };
+
+    run_row(ui, 0, &mut |ui| {
+        ui.horizontal(|ui| {
+            left_label(ui, LABEL_W, 24.0, s.language);
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                for &(lang, label) in LANGUAGES.iter().rev() {
+                    if seg_button(ui, label, config.language == lang).clicked()
+                        && config.language != lang
+                    {
+                        actions.push(GuiAction::SetLanguage(lang));
+                    }
                 }
-            }
+            });
         });
     });
-    ui.add_space(10.0);
+    ui.add_space(4.0);
 
     let mut bgm = config.bgm_volume;
     let mut se = config.se_volume;
     let mut voice = config.voice_volume;
     let mut changed = false;
-    changed |= volume_row(ui, LABEL_W, s.bgm, &mut bgm);
-    changed |= volume_row(ui, LABEL_W, s.se, &mut se);
-    changed |= volume_row(ui, LABEL_W, s.voice, &mut voice);
+    run_row(ui, 1, &mut |ui| {
+        changed |= volume_row(ui, LABEL_W, s.bgm, &mut bgm);
+    });
+    run_row(ui, 2, &mut |ui| {
+        changed |= volume_row(ui, LABEL_W, s.se, &mut se);
+    });
+    run_row(ui, 3, &mut |ui| {
+        changed |= volume_row(ui, LABEL_W, s.voice, &mut voice);
+    });
     if changed {
         actions.push(GuiAction::SetVolumes { bgm, se, voice });
     }
-    ui.add_space(10.0);
+    ui.add_space(4.0);
 
-    ui.horizontal(|ui| {
-        left_label(ui, LABEL_W, 24.0, s.fullscreen);
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            let mut fs = config.fullscreen;
-            if ui.checkbox(&mut fs, "").changed() {
-                actions.push(GuiAction::SetFullscreen(fs));
-            }
+    run_row(ui, 4, &mut |ui| {
+        ui.horizontal(|ui| {
+            left_label(ui, LABEL_W, 24.0, s.fullscreen);
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let mut fs = config.fullscreen;
+                if ui.checkbox(&mut fs, "").changed() {
+                    actions.push(GuiAction::SetFullscreen(fs));
+                }
+            });
         });
     });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn keybindings_rows(
+    ui: &mut Ui,
+    bindings: &KeyBindings,
+    row_offset: usize,
+    cursor: &mut usize,
+    capturing: &mut Option<BindableAction>,
+    pointer_moved: bool,
+    scroll_target: bool,
+    s: &Strings,
+) {
+    for (i, &action) in BindableAction::ALL.iter().enumerate() {
+        let row_idx = row_offset + i;
+        let focused = *cursor == row_idx;
+        let is_cap = *capturing == Some(action);
+        let mut clicked = false;
+        let resp = focused_row_frame(ui, focused || is_cap, &mut |ui| {
+            ui.horizontal(|ui| {
+                ui.allocate_ui_with_layout(
+                    vec2((ui.available_width() - 80.0).max(120.0), 24.0),
+                    Layout::left_to_right(Align::Center),
+                    |ui| {
+                        ui.label(RichText::new(action_label(s, action)).size(13.0).color(
+                            if focused || is_cap {
+                                Color32::WHITE
+                            } else {
+                                Color32::from_rgb(202, 206, 216)
+                            },
+                        ));
+                    },
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let key_text = if is_cap {
+                        s.press_key
+                    } else {
+                        bindings.get(action)
+                    };
+                    if key_pill_button(ui, key_text, is_cap).clicked() {
+                        clicked = true;
+                    }
+                });
+            });
+        });
+        if focused && scroll_target {
+            ui.scroll_to_rect(resp.rect.expand(12.0), None);
+        }
+        if resp.hovered() && pointer_moved {
+            *cursor = row_idx;
+        }
+        if clicked {
+            *cursor = row_idx;
+            *capturing = if is_cap { None } else { Some(action) };
+        }
+    }
+}
+
+fn focused_row_frame(ui: &mut Ui, focused: bool, body: &mut dyn FnMut(&mut Ui)) -> Response {
+    let fill = if focused {
+        Color32::from_rgb(28, 31, 39)
+    } else {
+        Color32::TRANSPARENT
+    };
+    let resp = Frame::NONE
+        .fill(fill)
+        .corner_radius(CornerRadius::same(5))
+        .inner_margin(Margin {
+            left: 10,
+            right: 6,
+            top: 3,
+            bottom: 3,
+        })
+        .show(ui, |ui| {
+            body(ui);
+        })
+        .response;
+    if focused {
+        let r = resp.rect;
+        let bar = Rect::from_center_size(pos2(r.left() + 2.0, r.center().y), vec2(2.0, 14.0));
+        ui.painter()
+            .rect_filled(bar, CornerRadius::same(1), Color32::WHITE);
+    }
+    resp
+}
+
+fn key_pill_button(ui: &mut Ui, label: &str, capturing: bool) -> Response {
+    let (fill, color, border) = if capturing {
+        (PRIMARY_FILL, PRIMARY_INK, PRIMARY_FILL)
+    } else {
+        (CARD, TEXT, BORDER)
+    };
+    let text = if capturing {
+        RichText::new(label).size(11.5).color(color)
+    } else {
+        RichText::new(label).size(12.0).monospace().color(color)
+    };
+    let btn = egui::Button::new(text)
+        .fill(fill)
+        .stroke(Stroke::new(1.0_f32, border))
+        .corner_radius(CornerRadius::same(5))
+        .min_size(vec2(68.0, 24.0));
+    ui.add(btn).on_hover_cursor(CursorIcon::PointingHand)
 }
 
 fn left_label(ui: &mut Ui, width: f32, height: f32, text: &str) {
@@ -1031,7 +1771,7 @@ fn volume_row(ui: &mut Ui, label_w: f32, label: &str, value: &mut f32) -> bool {
                     );
                 },
             );
-            let w = (ui.available_width() - 8.0).clamp(80.0, 230.0);
+            let w = (ui.available_width() - 8.0).clamp(80.0, 220.0);
             ui.spacing_mut().slider_width = w;
             if ui
                 .add(egui::Slider::new(value, 0.0..=1.0).show_value(false))
@@ -1313,6 +2053,7 @@ struct Strings {
     tab_saves: &'static str,
     tab_chapters: &'static str,
     tab_settings: &'static str,
+    tab_keybindings: &'static str,
     continue_: &'static str,
     new_game: &'static str,
     resume: &'static str,
@@ -1341,6 +2082,33 @@ struct Strings {
     delete: &'static str,
     confirm_del: &'static str,
     no_chapters: &'static str,
+    reset_defaults: &'static str,
+    press_key: &'static str,
+    kb_advance: &'static str,
+    kb_language: &'static str,
+    kb_backlog: &'static str,
+    kb_hide_ui: &'static str,
+    kb_hint: &'static str,
+    kb_auto: &'static str,
+    kb_skip: &'static str,
+    kb_quick_save: &'static str,
+    kb_quick_load: &'static str,
+    kb_fullscreen: &'static str,
+}
+
+fn action_label(s: &Strings, action: BindableAction) -> &'static str {
+    match action {
+        BindableAction::Advance => s.kb_advance,
+        BindableAction::CycleLanguage => s.kb_language,
+        BindableAction::Backlog => s.kb_backlog,
+        BindableAction::HideUi => s.kb_hide_ui,
+        BindableAction::ToggleHint => s.kb_hint,
+        BindableAction::Auto => s.kb_auto,
+        BindableAction::Skip => s.kb_skip,
+        BindableAction::QuickSave => s.kb_quick_save,
+        BindableAction::QuickLoad => s.kb_quick_load,
+        BindableAction::Fullscreen => s.kb_fullscreen,
+    }
 }
 
 const fn strings(lang: Language) -> &'static Strings {
@@ -1350,6 +2118,7 @@ const fn strings(lang: Language) -> &'static Strings {
             tab_saves: "读取存档",
             tab_chapters: "章节选择",
             tab_settings: "设置",
+            tab_keybindings: "快捷键",
             continue_: "继续游戏",
             new_game: "新游戏",
             resume: "继续游玩",
@@ -1378,12 +2147,25 @@ const fn strings(lang: Language) -> &'static Strings {
             delete: "删除",
             confirm_del: "确认?",
             no_chapters: "请先配置有效的 Steam 游戏目录",
+            reset_defaults: "恢复默认",
+            press_key: "按键…",
+            kb_advance: "推进 / 确认",
+            kb_language: "切换语言",
+            kb_backlog: "对话历史",
+            kb_hide_ui: "隐藏界面",
+            kb_hint: "操作提示",
+            kb_auto: "自动模式",
+            kb_skip: "快进（按住）",
+            kb_quick_save: "快速保存",
+            kb_quick_load: "快速读取",
+            kb_fullscreen: "全屏切换",
         },
         Language::ZhHant => &Strings {
             game_title: "魔法使之夜",
             tab_saves: "讀取存檔",
             tab_chapters: "章節選擇",
             tab_settings: "設定",
+            tab_keybindings: "快速鍵",
             continue_: "繼續遊戲",
             new_game: "新遊戲",
             resume: "繼續遊玩",
@@ -1412,12 +2194,25 @@ const fn strings(lang: Language) -> &'static Strings {
             delete: "刪除",
             confirm_del: "確認?",
             no_chapters: "請先配置有效的 Steam 遊戲目錄",
+            reset_defaults: "恢復預設",
+            press_key: "按鍵…",
+            kb_advance: "推進 / 確認",
+            kb_language: "切換語言",
+            kb_backlog: "對話歷史",
+            kb_hide_ui: "隱藏介面",
+            kb_hint: "操作提示",
+            kb_auto: "自動模式",
+            kb_skip: "快進（按住）",
+            kb_quick_save: "快速保存",
+            kb_quick_load: "快速讀取",
+            kb_fullscreen: "全螢幕切換",
         },
         Language::Ja => &Strings {
             game_title: "魔法使いの夜",
             tab_saves: "ロード",
             tab_chapters: "チャプター",
             tab_settings: "設定",
+            tab_keybindings: "キー設定",
             continue_: "つづきから",
             new_game: "はじめから",
             resume: "再開",
@@ -1446,12 +2241,25 @@ const fn strings(lang: Language) -> &'static Strings {
             delete: "削除",
             confirm_del: "確認?",
             no_chapters: "Steam フォルダを設定してください",
+            reset_defaults: "初期設定",
+            press_key: "入力…",
+            kb_advance: "送り / 決定",
+            kb_language: "言語切替",
+            kb_backlog: "バックログ",
+            kb_hide_ui: "UI 非表示",
+            kb_hint: "操作ヒント",
+            kb_auto: "オート",
+            kb_skip: "スキップ (長押し)",
+            kb_quick_save: "クイックセーブ",
+            kb_quick_load: "クイックロード",
+            kb_fullscreen: "全画面切替",
         },
         Language::En => &Strings {
             game_title: "Witch on the Holy Night",
             tab_saves: "Load",
             tab_chapters: "Chapters",
             tab_settings: "Settings",
+            tab_keybindings: "Keybindings",
             continue_: "Continue",
             new_game: "New Game",
             resume: "Resume",
@@ -1480,6 +2288,18 @@ const fn strings(lang: Language) -> &'static Strings {
             delete: "Delete",
             confirm_del: "Confirm?",
             no_chapters: "Configure a valid Steam game folder first",
+            reset_defaults: "Reset",
+            press_key: "Press…",
+            kb_advance: "Advance / Confirm",
+            kb_language: "Cycle Language",
+            kb_backlog: "Backlog",
+            kb_hide_ui: "Hide UI",
+            kb_hint: "Shortcut Hint",
+            kb_auto: "Auto Mode",
+            kb_skip: "Skip (Hold)",
+            kb_quick_save: "Quick Save",
+            kb_quick_load: "Quick Load",
+            kb_fullscreen: "Fullscreen",
         },
     }
 }
@@ -1536,8 +2356,11 @@ mod tests {
                 LauncherTab::Settings,
             ] {
                 let mut tab = t;
+                let mut nav = GuiNav::default();
                 let mut actions = Vec::new();
-                run_once(&ctx, |c| draw_launcher_ui(c, &lm, &mut tab, &mut actions));
+                run_once(&ctx, |c| {
+                    draw_launcher_ui(c, &lm, &mut tab, &mut nav, &mut actions)
+                });
                 assert!(actions.is_empty());
             }
             let pm = PauseModel {
@@ -1549,15 +2372,136 @@ mod tests {
             for t in [
                 PauseTab::Menu,
                 PauseTab::Settings,
+                PauseTab::Keybindings,
                 PauseTab::Save,
                 PauseTab::Load,
             ] {
                 let mut tab = t;
+                let mut nav = GuiNav::default();
                 let mut actions = Vec::new();
-                run_once(&ctx, |c| draw_pause_ui(c, &pm, &mut tab, &mut actions));
+                run_once(&ctx, |c| {
+                    draw_pause_ui(c, &pm, &mut tab, &mut nav, &mut actions)
+                });
                 assert!(actions.is_empty());
             }
         }
+    }
+
+    #[test]
+    fn launcher_keyboard_navigation_opens_chapters_and_launches() {
+        let ctx = Context::default();
+        apply_theme(&ctx);
+        let chapters = vec![
+            ChapterEntry {
+                script: "start_script.chs",
+                zh_hans: "序章",
+                zh_hant: "序章",
+                ja: "プロローグ",
+                en: "Prologue",
+            },
+            ChapterEntry {
+                script: "1_0.chs",
+                zh_hans: "第 1 章",
+                zh_hant: "第 1 章",
+                ja: "第1章",
+                en: "Chapter 1",
+            },
+        ];
+        let slots = vec![None; NUM_SAVE_SLOTS];
+        let dir = GameDirStatus::Valid {
+            path: PathBuf::from("/games/WITCH ON THE HOLY NIGHT"),
+            hfa_count: 52,
+            chs_count: 250,
+        };
+        let cfg = AppConfig::default();
+        let lm = LauncherModel {
+            config: &cfg,
+            dir_status: &dir,
+            has_auto_save: true,
+            auto_save_hint: None,
+            slots: &slots,
+            chapters: &chapters,
+            status_message: None,
+        };
+        let mut tab = LauncherTab::Play;
+        let mut nav = GuiNav::default();
+        let mut actions = Vec::new();
+
+        // Down x3 (Continue -> NewGame -> Saves -> Chapters), then Confirm opens Chapters sheet.
+        nav.pending_keys
+            .extend([NavKey::Down, NavKey::Down, NavKey::Down, NavKey::Confirm]);
+        run_once(&ctx, |c| {
+            draw_launcher_ui(c, &lm, &mut tab, &mut nav, &mut actions)
+        });
+        assert_eq!(tab, LauncherTab::Chapters);
+        assert!(actions.is_empty());
+
+        // Down selects chapter 1, Confirm starts it.
+        nav.pending_keys.extend([NavKey::Down, NavKey::Confirm]);
+        run_once(&ctx, |c| {
+            draw_launcher_ui(c, &lm, &mut tab, &mut nav, &mut actions)
+        });
+        assert_eq!(actions, vec![GuiAction::StartChapter("1_0.chs".into())]);
+
+        // Back closes the sheet.
+        actions.clear();
+        nav.pending_keys.push(NavKey::Back);
+        run_once(&ctx, |c| {
+            draw_launcher_ui(c, &lm, &mut tab, &mut nav, &mut actions)
+        });
+        assert_eq!(tab, LauncherTab::Play);
+    }
+
+    #[test]
+    fn pause_keyboard_navigation_and_keybind_capture() {
+        let ctx = Context::default();
+        apply_theme(&ctx);
+        let slots = vec![None; NUM_SAVE_SLOTS];
+        let cfg = AppConfig::default();
+        let pm = PauseModel {
+            config: &cfg,
+            is_demo: false,
+            slots: &slots,
+            status_message: None,
+        };
+        let mut tab = PauseTab::Menu;
+        let mut nav = GuiNav::default();
+        let mut actions = Vec::new();
+
+        // Resume(0) -> Save(1) -> Load(2) -> Settings(3) -> Keybindings(4)
+        nav.pending_keys.extend([
+            NavKey::Down,
+            NavKey::Down,
+            NavKey::Down,
+            NavKey::Down,
+            NavKey::Confirm,
+        ]);
+        run_once(&ctx, |c| {
+            draw_pause_ui(c, &pm, &mut tab, &mut nav, &mut actions)
+        });
+        assert_eq!(tab, PauseTab::Keybindings);
+
+        // Confirm on row 0 starts keybind capture for Advance.
+        nav.pending_keys.push(NavKey::Confirm);
+        run_once(&ctx, |c| {
+            draw_pause_ui(c, &pm, &mut tab, &mut nav, &mut actions)
+        });
+        assert_eq!(nav.capturing, Some(BindableAction::Advance));
+
+        // Back returns to PauseTab::Menu, then Back again emits ResumeGame.
+        nav.capturing = None;
+        nav.pending_keys.push(NavKey::Back);
+        run_once(&ctx, |c| {
+            draw_pause_ui(c, &pm, &mut tab, &mut nav, &mut actions)
+        });
+        assert_eq!(tab, PauseTab::Menu);
+        assert!(actions.is_empty());
+
+        nav.pending_keys.push(NavKey::Back);
+        run_once(&ctx, |c| {
+            draw_pause_ui(c, &pm, &mut tab, &mut nav, &mut actions)
+        });
+        assert_eq!(actions, vec![GuiAction::ResumeGame]);
     }
 
     #[test]

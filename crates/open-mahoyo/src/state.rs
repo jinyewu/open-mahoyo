@@ -7,6 +7,122 @@ use std::path::PathBuf;
 /// Number of manual player save slots exposed in the GUI.
 pub const NUM_SAVE_SLOTS: usize = 8;
 
+/// Rebindable in-game keyboard actions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum BindableAction {
+    Advance,
+    CycleLanguage,
+    Backlog,
+    HideUi,
+    ToggleHint,
+    Auto,
+    Skip,
+    QuickSave,
+    QuickLoad,
+    Fullscreen,
+}
+
+impl BindableAction {
+    pub const ALL: [Self; 10] = [
+        Self::Advance,
+        Self::CycleLanguage,
+        Self::Backlog,
+        Self::HideUi,
+        Self::ToggleHint,
+        Self::Auto,
+        Self::Skip,
+        Self::QuickSave,
+        Self::QuickLoad,
+        Self::Fullscreen,
+    ];
+}
+
+/// Customizable keyboard bindings persisted in `config.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct KeyBindings {
+    pub advance: String,
+    pub cycle_language: String,
+    pub backlog: String,
+    pub hide_ui: String,
+    pub toggle_hint: String,
+    pub auto: String,
+    pub skip: String,
+    pub quick_save: String,
+    pub quick_load: String,
+    pub fullscreen: String,
+}
+
+impl Default for KeyBindings {
+    fn default() -> Self {
+        Self {
+            advance: "Space".into(),
+            cycle_language: "L".into(),
+            backlog: "B".into(),
+            hide_ui: "V".into(),
+            toggle_hint: "H".into(),
+            auto: "A".into(),
+            skip: "Ctrl".into(),
+            quick_save: "F5".into(),
+            quick_load: "F9".into(),
+            fullscreen: "F".into(),
+        }
+    }
+}
+
+impl KeyBindings {
+    pub fn get(&self, action: BindableAction) -> &str {
+        match action {
+            BindableAction::Advance => &self.advance,
+            BindableAction::CycleLanguage => &self.cycle_language,
+            BindableAction::Backlog => &self.backlog,
+            BindableAction::HideUi => &self.hide_ui,
+            BindableAction::ToggleHint => &self.toggle_hint,
+            BindableAction::Auto => &self.auto,
+            BindableAction::Skip => &self.skip,
+            BindableAction::QuickSave => &self.quick_save,
+            BindableAction::QuickLoad => &self.quick_load,
+            BindableAction::Fullscreen => &self.fullscreen,
+        }
+    }
+
+    fn get_mut(&mut self, action: BindableAction) -> &mut String {
+        match action {
+            BindableAction::Advance => &mut self.advance,
+            BindableAction::CycleLanguage => &mut self.cycle_language,
+            BindableAction::Backlog => &mut self.backlog,
+            BindableAction::HideUi => &mut self.hide_ui,
+            BindableAction::ToggleHint => &mut self.toggle_hint,
+            BindableAction::Auto => &mut self.auto,
+            BindableAction::Skip => &mut self.skip,
+            BindableAction::QuickSave => &mut self.quick_save,
+            BindableAction::QuickLoad => &mut self.quick_load,
+            BindableAction::Fullscreen => &mut self.fullscreen,
+        }
+    }
+
+    /// Assigns `key` to `action`, swapping with any other action that already used `key`.
+    pub fn set(&mut self, action: BindableAction, key: String) {
+        let prev = self.get(action).to_owned();
+        if prev.eq_ignore_ascii_case(&key) {
+            return;
+        }
+        if let Some(other) = BindableAction::ALL
+            .into_iter()
+            .find(|&a| a != action && self.get(a).eq_ignore_ascii_case(&key))
+        {
+            *self.get_mut(other) = prev;
+        }
+        *self.get_mut(action) = key;
+    }
+
+    pub fn action_for(&self, key: &str) -> Option<BindableAction> {
+        BindableAction::ALL
+            .into_iter()
+            .find(|&a| self.get(a).eq_ignore_ascii_case(key))
+    }
+}
+
 /// Persisted user preferences (`config.json` beside the `saves/` folder).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -17,6 +133,7 @@ pub struct AppConfig {
     pub se_volume: f32,
     pub voice_volume: f32,
     pub fullscreen: bool,
+    pub keybindings: KeyBindings,
 }
 
 impl Default for AppConfig {
@@ -28,6 +145,7 @@ impl Default for AppConfig {
             se_volume: 0.90,
             voice_volume: 1.0,
             fullscreen: false,
+            keybindings: KeyBindings::default(),
         }
     }
 }
@@ -130,6 +248,7 @@ pub enum GuiAction {
     SetLanguage(Language),
     SetVolumes { bgm: f32, se: f32, voice: f32 },
     SetFullscreen(bool),
+    ResetKeyBindings,
     ResumeGame,
     ReturnToLauncher,
     Quit,

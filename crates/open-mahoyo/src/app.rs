@@ -1,10 +1,11 @@
 //! Cross-platform `winit` application: unified Launcher + 60 Hz fixed-step VN runtime +
 //! `egui` pause/settings overlay.
 
-use crate::gui::GuiLayer;
-use crate::input::{Action, confirm_action, key_action, next_language};
+use crate::gui::{GuiLayer, NavKey};
+use crate::input::{Action, confirm_action, key_action, key_to_binding, next_language};
 use crate::state::{
-    AppConfig, ChapterEntry, GameDirStatus, GuiAction, LauncherModel, PauseModel, SaveSlotInfo,
+    AppConfig, ChapterEntry, GameDirStatus, GuiAction, KeyBindings, LauncherModel, PauseModel,
+    SaveSlotInfo,
 };
 use crate::storage;
 use mahoyo_assets::{SteamAssetSource, SyntheticAssetSource};
@@ -592,6 +593,10 @@ impl App {
                     self.save_config_quiet();
                 }
                 GuiAction::SetFullscreen(fs) => self.apply_fullscreen(fs),
+                GuiAction::ResetKeyBindings => {
+                    self.config.keybindings = KeyBindings::default();
+                    self.save_config_quiet();
+                }
                 GuiAction::ResumeGame => {
                     if let Some(play) = self.play.as_mut() {
                         play.pause_open = false;
@@ -713,6 +718,34 @@ impl App {
                     info!(choice = c.index, label = %c.label, "choice selected");
                     play.pending.push(InputEvent::SelectChoice(c.index));
                     play.hovered = None;
+                }
+            }
+            Action::MoveChoice(delta) => {
+                let choices = &play.out.scene.choices;
+                let enabled: Vec<usize> = choices
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, c)| c.enabled)
+                    .map(|(i, _)| i)
+                    .collect();
+                if !enabled.is_empty() {
+                    let next = match play
+                        .hovered
+                        .and_then(|h| enabled.iter().position(|&i| i == h))
+                    {
+                        Some(pos) => {
+                            let idx = (pos as isize + delta).rem_euclid(enabled.len() as isize);
+                            enabled[idx as usize]
+                        }
+                        None => {
+                            if delta >= 0 {
+                                enabled[0]
+                            } else {
+                                *enabled.last().unwrap()
+                            }
+                        }
+                    };
+                    play.hovered = Some(next);
                 }
             }
             Action::SkipMovie => {
@@ -1238,7 +1271,7 @@ impl ApplicationHandler for App {
                 let gui = GuiLayer::new(
                     &window,
                     r.device(),
-                    r.surface_format(),
+                    r.overlay_format(),
                     self.config.language,
                 );
                 self.gui = Some(gui);
@@ -1278,24 +1311,39 @@ impl ApplicationHandler for App {
         }
 
         if self.gui_active() {
-            // `Esc` closes the pause modal cleanly during gameplay.
             if let WindowEvent::KeyboardInput {
                 event: ref key_ev, ..
             } = event
-                && key_ev.state == ElementState::Pressed
-                && !key_ev.repeat
-                && matches!(key_ev.logical_key, Key::Named(NamedKey::Escape))
-                && let Some(play) = self.play.as_mut()
-                && play.pause_open
             {
-                play.pause_open = false;
-                play.last_tick = Some(Instant::now());
-                play.accumulator = Duration::ZERO;
-                self.status_message = None;
-                if let Some(w) = &self.window {
-                    w.request_redraw();
+                if let Some(gui) = self.gui.as_mut()
+                    && gui.is_capturing_keybind()
+                {
+                    if key_ev.state == ElementState::Pressed && !key_ev.repeat {
+                        if matches!(key_ev.logical_key, Key::Named(NamedKey::Escape)) {
+                            gui.cancel_keybind_capture();
+                        } else if let Some(binding) = key_to_binding(&key_ev.logical_key)
+                            && let Some(action) = gui.take_capturing_keybind()
+                        {
+                            self.config.keybindings.set(action, binding);
+                            self.save_config_quiet();
+                        }
+                        if let Some(w) = &self.window {
+                            w.request_redraw();
+                        }
+                    }
+                    return;
                 }
-                return;
+                if let Some((nav_key, allow_repeat)) = gui_nav_key(&key_ev.logical_key) {
+                    if key_ev.state == ElementState::Pressed && (allow_repeat || !key_ev.repeat) {
+                        if let Some(gui) = self.gui.as_mut() {
+                            gui.push_nav_key(nav_key);
+                        }
+                        if let Some(w) = &self.window {
+                            w.request_redraw();
+                        }
+                    }
+                    return;
+                }
             }
             if let (Some(w), Some(gui)) = (&self.window, &mut self.gui) {
                 let resp = gui.on_window_event(w, &event);
@@ -1367,6 +1415,7 @@ impl ApplicationHandler for App {
                         play.out.status,
                         &play.out.scene.choices,
                         play.hovered,
+                        &self.config.keybindings,
                     )
                 });
                 if let Some(a) = action {
@@ -1389,6 +1438,25 @@ impl ApplicationHandler for App {
         // macOS Quit menu / Cmd+Q invokes `applicationWillTerminate:` and exits via `exiting()`,
         // never returning from `EventLoop::run_app`.
         self.auto_save_on_exit();
+    }
+}
+
+fn gui_nav_key(key: &Key) -> Option<(NavKey, bool)> {
+    match key {
+        Key::Named(NamedKey::ArrowUp) => Some((NavKey::Up, true)),
+        Key::Named(NamedKey::ArrowDown) => Some((NavKey::Down, true)),
+        Key::Named(NamedKey::ArrowLeft) => Some((NavKey::Left, true)),
+        Key::Named(NamedKey::ArrowRight) => Some((NavKey::Right, true)),
+        Key::Named(NamedKey::Enter | NamedKey::Space) => Some((NavKey::Confirm, false)),
+        Key::Named(NamedKey::Escape) => Some((NavKey::Back, false)),
+        Key::Character(s) => match s.as_str() {
+            "w" | "W" => Some((NavKey::Up, true)),
+            "s" | "S" => Some((NavKey::Down, true)),
+            "a" | "A" => Some((NavKey::Left, true)),
+            "d" | "D" => Some((NavKey::Right, true)),
+            _ => None,
+        },
+        _ => None,
     }
 }
 

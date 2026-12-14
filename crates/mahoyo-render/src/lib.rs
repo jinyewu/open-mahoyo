@@ -700,6 +700,7 @@ fn write_rgba(queue: &wgpu::Queue, texture: &wgpu::Texture, width: u32, height: 
 pub struct Renderer {
     surface: wgpu::Surface<'static>,
     config: wgpu::SurfaceConfiguration,
+    overlay_format: wgpu::TextureFormat,
     compositor: Compositor,
     adapter_info: wgpu::AdapterInfo,
 }
@@ -750,6 +751,12 @@ impl Renderer {
                 .copied()
                 .unwrap_or(wgpu::CompositeAlphaMode::Auto)
         };
+        let overlay_format = format.remove_srgb_suffix();
+        let view_formats = if overlay_format != format {
+            vec![overlay_format]
+        } else {
+            vec![]
+        };
         let config = wgpu::SurfaceConfiguration {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
             format,
@@ -758,12 +765,13 @@ impl Renderer {
             present_mode: wgpu::PresentMode::Fifo,
             desired_maximum_frame_latency: 2,
             alpha_mode,
-            view_formats: vec![],
+            view_formats,
         };
         surface.configure(&device, &config);
         Ok(Self {
             surface,
             config,
+            overlay_format,
             compositor: Compositor::new(device, queue, format),
             adapter_info,
         })
@@ -832,6 +840,11 @@ impl Renderer {
         self.config.format
     }
 
+    /// Non-sRGB texture view format for gamma-space UI overlays (such as `egui`).
+    pub fn overlay_format(&self) -> wgpu::TextureFormat {
+        self.overlay_format
+    }
+
     pub fn render(
         &mut self,
         scene: &SceneSnapshot,
@@ -883,12 +896,20 @@ impl Renderer {
         let (w, h) = (self.config.width, self.config.height);
         self.compositor
             .encode(&mut encoder, &view, w, h, scene, assets);
+        let overlay_view = if self.overlay_format != self.config.format {
+            Some(frame.texture.create_view(&wgpu::TextureViewDescriptor {
+                format: Some(self.overlay_format),
+                ..Default::default()
+            }))
+        } else {
+            None
+        };
         draw_overlay(
             self.compositor.device(),
             self.compositor.queue(),
             &mut encoder,
-            &view,
-            self.config.format,
+            overlay_view.as_ref().unwrap_or(&view),
+            self.overlay_format,
             w,
             h,
         );
@@ -958,12 +979,20 @@ impl Renderer {
             });
         }
         let (w, h) = (self.config.width, self.config.height);
+        let overlay_view = if self.overlay_format != self.config.format {
+            Some(frame.texture.create_view(&wgpu::TextureViewDescriptor {
+                format: Some(self.overlay_format),
+                ..Default::default()
+            }))
+        } else {
+            None
+        };
         draw_overlay(
             self.compositor.device(),
             self.compositor.queue(),
             &mut encoder,
-            &view,
-            self.config.format,
+            overlay_view.as_ref().unwrap_or(&view),
+            self.overlay_format,
             w,
             h,
         );

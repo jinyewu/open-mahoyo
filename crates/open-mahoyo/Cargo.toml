@@ -1,0 +1,21 @@
+[package]
+name = "open-mahoyo"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+mahoyo-core.workspace = true
+mahoyo-assets.workspace = true
+mahoyo-vm.workspace = true
+mahoyo-render.workspace = true
+mahoyo-media.workspace = true
+mahoyo-text.workspace = true
+winit.workspace = true
+wgpu.workspace = true
+pollster.workspace = true
+clap.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true

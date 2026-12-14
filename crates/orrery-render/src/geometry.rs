@@ -216,6 +216,7 @@ mod tests {
             tint: ColorRgba::WHITE,
             blend: BlendMode::Normal,
             visible,
+            uv_rect: None,
         };
         let layers = vec![
             mk(5, 10, true),

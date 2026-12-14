@@ -228,6 +228,9 @@ pub struct Layer {
     pub tint: ColorRgba,
     pub blend: BlendMode,
     pub visible: bool,
+    /// Optional normalized UV crop `[u0, v0, u1, v1]` in `[0.0, 1.0]` (`None` = full texture).
+    #[serde(default)]
+    pub uv_rect: Option<[f32; 4]>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

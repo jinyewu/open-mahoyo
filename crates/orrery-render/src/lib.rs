@@ -832,6 +832,7 @@ mod gpu_tests {
             tint: ColorRgba::WHITE,
             blend,
             visible: true,
+            uv_rect: None,
         }
     }
 

@@ -178,9 +178,20 @@ impl MahoyoRuntime {
         source: Arc<SteamAssetSource>,
         language: Language,
     ) -> Result<Self, EngineError> {
-        let name = source
-            .first_script_name()
-            .ok_or_else(|| AssetError::NotFound("*.chs".into()))?;
+        Self::from_steam_script(source, language, None)
+    }
+
+    pub fn from_steam_script(
+        source: Arc<SteamAssetSource>,
+        language: Language,
+        script_name: Option<&str>,
+    ) -> Result<Self, EngineError> {
+        let name = match script_name {
+            Some(s) => s.to_string(),
+            None => source
+                .first_script_name()
+                .ok_or_else(|| AssetError::NotFound("*.chs".into()))?,
+        };
         let bytes = source.read_bytes(&AssetId::new(&name))?;
         let script = Script::parse(&bytes).map_err(|error| match error {
             hunex_chs::Error::UnregisteredOpcode { offset, opcode } => {
@@ -419,6 +430,7 @@ pub(super) fn layer(
         blend: BlendMode::Normal,
         tint: ColorRgba::WHITE,
         visible: true,
+        uv_rect: None,
     }
 }
 

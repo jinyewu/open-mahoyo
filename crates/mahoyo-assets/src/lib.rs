@@ -443,10 +443,7 @@ impl AssetSource for SteamAssetSource {
         let entry = self.entry(id.as_str())?;
         let bytes = entry.decoded()?;
         if entry.name.ends_with(".hw") {
-            return Ok(hunex_hw::Hw::parse(&bytes)
-                .map_err(decode_error)?
-                .payload()
-                .into());
+            return Ok(extract_hw_payload(&bytes)?.into());
         }
         Ok(bytes.into())
     }
@@ -474,4 +471,39 @@ impl AssetSource for SteamAssetSource {
         let name = key(id.as_str());
         self.entry(&name).is_ok() || self.movies.contains_key(&name)
     }
+}
+
+/// Extracts the raw Ogg Vorbis payload from a HuneX `.hw` container.
+///
+/// Steam 1.1 looping BGM tracks store loop metadata at `0x18..0x24` (`loop_flag = 1`,
+/// `loop_start`, `loop_end`), which `hunex_hw::Hw::parse` rejects as non-zero padding.
+fn extract_hw_payload(bytes: &[u8]) -> Result<&[u8], AssetError> {
+    const HEADER_SIZE: usize = 0x40;
+    if bytes.len() < HEADER_SIZE {
+        return Err(decode_error(format!(
+            "hw file truncated at 0x{:x}",
+            bytes.len()
+        )));
+    }
+    let header_len = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as usize;
+    if header_len != HEADER_SIZE {
+        return Err(decode_error(format!(
+            "hw header length is 0x{header_len:x}, expected 0x40"
+        )));
+    }
+    if &bytes[4..8] != b"hw  " {
+        return Err(decode_error("hw tag is not `hw  `"));
+    }
+    let stored_len = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]) as usize;
+    let payload = &bytes[HEADER_SIZE..];
+    if stored_len != payload.len() {
+        return Err(decode_error(format!(
+            "hw payload length is {stored_len}, actual {}",
+            payload.len()
+        )));
+    }
+    if !payload.starts_with(b"OggS") {
+        return Err(decode_error("hw payload does not start with OggS"));
+    }
+    Ok(payload)
 }

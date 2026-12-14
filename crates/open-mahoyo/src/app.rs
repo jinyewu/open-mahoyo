@@ -1512,4 +1512,18 @@ mod tests {
         let hz = 1.0 / STEP.as_secs_f64();
         assert!((hz - 60.0).abs() < 0.01);
     }
+
+    #[test]
+    #[ignore = "requires local Steam 1.1 install"]
+    fn decodes_real_steam_looping_bgm_hw_tracks() {
+        let dir = storage::detect_steam_game_dir().expect("local Steam install");
+        let src = SteamAssetSource::open(&dir).expect("open steam assets");
+        for name in ["m19.hw", "m27.hw", "m04.hw", "m29.hw"] {
+            let bytes = src.read_bytes(&AssetId::new(name)).expect(name);
+            let decoded = mahoyo_media::decode::decode_ogg(&bytes).expect(name);
+            assert_eq!(decoded.sample_rate, 48_000);
+            assert_eq!(decoded.channels, 2);
+            assert!(decoded.samples.len() > 48_000 * 10);
+        }
+    }
 }

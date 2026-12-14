@@ -210,14 +210,18 @@ fn extracts_hw_vorbis_payload() {
     }
     ogg[22..26].copy_from_slice(&crc.to_le_bytes());
     let dir = Fixture::new();
-    dir.archive(
-        "sound.hfa",
-        vec![("echo.hw", hunex_hw::wrap(&ogg).unwrap())],
-    );
+    let plain = hunex_hw::wrap(&ogg).unwrap();
+    let mut looped = plain.clone();
+    // Steam 1.1 looping BGM tracks carry (loop_flag=1, loop_start, loop_end) at 0x18..0x24.
+    looped[0x18..0x1C].copy_from_slice(&1u32.to_le_bytes());
+    looped[0x1C..0x20].copy_from_slice(&58_946u32.to_le_bytes());
+    looped[0x20..0x24].copy_from_slice(&6_058_948u32.to_le_bytes());
+    dir.archive("sound.hfa", vec![("echo.hw", plain), ("m19.hw", looped)]);
     let source = dir.open();
     let id = AssetId::new("echo.hw");
     assert_eq!(&*source.read_bytes(&id).unwrap(), ogg);
     assert_eq!(&source.read_stored(&id).unwrap()[4..8], b"hw  ");
+    assert_eq!(&*source.read_bytes(&AssetId::new("m19.hw")).unwrap(), ogg);
 }
 
 #[test]

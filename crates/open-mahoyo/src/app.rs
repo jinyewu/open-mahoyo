@@ -4,8 +4,7 @@
 use crate::gui::GuiLayer;
 use crate::input::{Action, confirm_action, key_action, next_language};
 use crate::state::{
-    AppConfig, ChapterEntry, GameDirStatus, GuiAction, LauncherModel, LauncherStyle, PauseModel,
-    SaveSlotInfo,
+    AppConfig, ChapterEntry, GameDirStatus, GuiAction, LauncherModel, PauseModel, SaveSlotInfo,
 };
 use crate::storage;
 use mahoyo_assets::{SteamAssetSource, SyntheticAssetSource};
@@ -36,15 +35,9 @@ const MAX_STEPS_PER_FRAME: u32 = 8;
 const TOAST_TIME: Duration = Duration::from_millis(1800);
 const MAX_BACKLOG: usize = 300;
 const LAUNCHER_CLEAR: ColorRgba = ColorRgba {
-    r: 0.02,
-    g: 0.035,
-    b: 0.105,
-    a: 1.0,
-};
-const DESKTOP_CLEAR: ColorRgba = ColorRgba {
-    r: 0.067,
-    g: 0.067,
-    b: 0.075,
+    r: 0.04,
+    g: 0.045,
+    b: 0.06,
     a: 1.0,
 };
 
@@ -62,7 +55,6 @@ pub enum LaunchMode {
 #[derive(Debug, Clone, Default)]
 pub struct RunOptions {
     pub lang_override: Option<Language>,
-    pub style_override: Option<LauncherStyle>,
     pub smoke_frames: Option<u64>,
     pub fullscreen: bool,
     pub mute: bool,
@@ -124,9 +116,6 @@ pub fn run(mode: LaunchMode, opts: RunOptions) -> Result<(), String> {
     let mut config = storage::load_config();
     if let Some(lang) = opts.lang_override {
         config.language = lang;
-    }
-    if let Some(style) = opts.style_override {
-        config.launcher_style = style;
     }
     if opts.fullscreen {
         config.fullscreen = true;
@@ -362,7 +351,7 @@ impl App {
             hovered: None,
             toast: None,
             halted: false,
-            show_hint: true,
+            show_hint: false,
             hide_ui: false,
             backlog: Vec::new(),
             backlog_open: false,
@@ -415,7 +404,7 @@ impl App {
             hovered: None,
             toast: None,
             halted: false,
-            show_hint: true,
+            show_hint: false,
             hide_ui: false,
             backlog: Vec::new(),
             backlog_open: false,
@@ -606,10 +595,6 @@ impl App {
                     self.save_config_quiet();
                 }
                 GuiAction::SetFullscreen(fs) => self.apply_fullscreen(fs),
-                GuiAction::SetLauncherStyle(style) => {
-                    self.config.launcher_style = style;
-                    self.save_config_quiet();
-                }
                 GuiAction::ResumeGame => {
                     if let Some(play) = self.play.as_mut() {
                         play.pause_open = false;
@@ -915,28 +900,18 @@ impl App {
         let Some(renderer) = self.renderer.as_mut() else {
             return;
         };
-        let status = match self.config.launcher_style {
-            LauncherStyle::Title => {
-                renderer.set_overlay_visible(false);
-                let assets: &dyn AssetSource = match &self.launcher_source {
-                    Some(src) => src.as_ref(),
-                    None => self.launcher_fallback.as_ref(),
-                };
-                renderer.render_with_overlay(
-                    &self.launcher_scene,
-                    assets,
-                    |device, queue, encoder, view, _fmt, w, h| {
-                        gui.render(device, queue, encoder, view, w, h, ppp, output);
-                    },
-                )
-            }
-            LauncherStyle::Desktop => renderer.render_clear_with_overlay(
-                DESKTOP_CLEAR,
-                |device, queue, encoder, view, _fmt, w, h| {
-                    gui.render(device, queue, encoder, view, w, h, ppp, output);
-                },
-            ),
+        renderer.set_overlay_visible(false);
+        let assets: &dyn AssetSource = match &self.launcher_source {
+            Some(src) => src.as_ref(),
+            None => self.launcher_fallback.as_ref(),
         };
+        let status = renderer.render_with_overlay(
+            &self.launcher_scene,
+            assets,
+            |device, queue, encoder, view, _fmt, w, h| {
+                gui.render(device, queue, encoder, view, w, h, ppp, output);
+            },
+        );
         match status {
             Ok(FrameStatus::Presented | FrameStatus::Skipped) => self.frames += 1,
             Err(err) => {
@@ -951,8 +926,8 @@ impl App {
         {
             let info = renderer.adapter_info();
             println!(
-                "smoke ok: {} frames on {} ({:?}), mode launcher ({:?})",
-                self.frames, info.name, info.backend, self.config.launcher_style
+                "smoke ok: {} frames on {} ({:?}), mode launcher",
+                self.frames, info.name, info.backend
             );
             event_loop.exit();
             return;
@@ -1003,19 +978,14 @@ impl App {
             }
         }
 
-        let (title, pause_open, script_name, is_demo) = {
+        let (title, pause_open, is_demo) = {
             let play = self.play.as_ref().expect("play active");
             let t = if play.out.scene.script_name.is_empty() {
                 play.title_prefix.clone()
             } else {
                 format!("{} [{}]", play.title_prefix, play.out.scene.script_name)
             };
-            (
-                t,
-                play.pause_open,
-                play.out.scene.script_name.clone(),
-                play.is_demo,
-            )
+            (t, play.pause_open, play.is_demo)
         };
         self.update_window_title(&title);
 
@@ -1025,7 +995,6 @@ impl App {
             };
             let model = PauseModel {
                 config: &self.config,
-                script_name: &script_name,
                 is_demo,
                 slots: &self.slots,
                 status_message: self.status_message.as_deref(),

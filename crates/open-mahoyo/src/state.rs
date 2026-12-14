@@ -7,17 +7,6 @@ use std::path::PathBuf;
 /// Number of manual player save slots exposed in the GUI.
 pub const NUM_SAVE_SLOTS: usize = 8;
 
-/// Visual style for the Launcher screen.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum LauncherStyle {
-    /// Full-bleed game title artwork with left-aligned typographic VN menu and slide-in drawers.
-    #[default]
-    Title,
-    /// Minimal native macOS / Linear-style 2-pane sidebar desktop layout.
-    Desktop,
-}
-
 /// Persisted user preferences (`config.json` beside the `saves/` folder).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -28,7 +17,6 @@ pub struct AppConfig {
     pub se_volume: f32,
     pub voice_volume: f32,
     pub fullscreen: bool,
-    pub launcher_style: LauncherStyle,
 }
 
 impl Default for AppConfig {
@@ -40,7 +28,6 @@ impl Default for AppConfig {
             se_volume: 0.90,
             voice_volume: 1.0,
             fullscreen: false,
-            launcher_style: LauncherStyle::Title,
         }
     }
 }
@@ -124,7 +111,6 @@ pub struct LauncherModel<'a> {
 #[derive(Debug, Clone, Copy)]
 pub struct PauseModel<'a> {
     pub config: &'a AppConfig,
-    pub script_name: &'a str,
     pub is_demo: bool,
     pub slots: &'a [Option<SaveSlotInfo>],
     pub status_message: Option<&'a str>,
@@ -145,7 +131,6 @@ pub enum GuiAction {
     SetLanguage(Language),
     SetVolumes { bgm: f32, se: f32, voice: f32 },
     SetFullscreen(bool),
-    SetLauncherStyle(LauncherStyle),
     ResumeGame,
     ReturnToLauncher,
     Quit,

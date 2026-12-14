@@ -84,14 +84,14 @@ const NAME_PX: f32 = 30.0;
 const CHOICE_PX: f32 = 34.0;
 const HINT_PX: f32 = 22.0;
 
-const NAVY_TOP: Rgba8 = Rgba8::new(13, 21, 50, 212);
-const NAVY_BOTTOM: Rgba8 = Rgba8::new(5, 9, 27, 232);
-const GOLD: Rgba8 = Rgba8::new(224, 194, 122, 255);
-const SILVER: Rgba8 = Rgba8::new(188, 198, 226, 255);
-const TEXT: Rgba8 = Rgba8::new(240, 242, 251, 255);
-const NAME: Rgba8 = Rgba8::new(242, 220, 166, 255);
-const SHADOW: Rgba8 = Rgba8::new(0, 0, 10, 160);
-const DISABLED: Rgba8 = Rgba8::new(128, 134, 156, 255);
+const NAVY_TOP: Rgba8 = Rgba8::new(10, 12, 18, 210);
+const NAVY_BOTTOM: Rgba8 = Rgba8::new(6, 8, 14, 226);
+const GOLD: Rgba8 = Rgba8::new(210, 214, 224, 255);
+const SILVER: Rgba8 = Rgba8::new(178, 184, 198, 255);
+const TEXT: Rgba8 = Rgba8::new(242, 244, 248, 255);
+const NAME: Rgba8 = Rgba8::new(240, 242, 248, 255);
+const SHADOW: Rgba8 = Rgba8::new(0, 0, 0, 150);
+const DISABLED: Rgba8 = Rgba8::new(124, 128, 140, 255);
 
 /// Everything the overlay needs for one frame.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -341,27 +341,13 @@ fn draw_dialogue_text(
 }
 
 fn draw_continue_marker(canvas: &mut Canvas, page_break: bool) {
-    let cx = DIALOGUE_BOX.x + DIALOGUE_BOX.w - 56.0;
-    let cy = DIALOGUE_BOX.y + DIALOGUE_BOX.h - 42.0;
-    canvas.sparkle(cx, cy, 16.0, GOLD.with_alpha(120));
-    canvas.fill_diamond(cx, cy, 7.0, GOLD);
+    let cx = DIALOGUE_BOX.x + DIALOGUE_BOX.w - 48.0;
+    let cy = DIALOGUE_BOX.y + DIALOGUE_BOX.h - 38.0;
+    canvas.fill_diamond(cx, cy, 5.5, SILVER.with_alpha(200));
     if page_break {
-        canvas.fill_diamond(cx, cy + 15.0, 4.0, GOLD.with_alpha(200));
+        canvas.fill_diamond(cx, cy + 13.0, 3.5, SILVER.with_alpha(150));
     }
 }
-
-/// Deterministic sparkles (`x`, `y` relative to the rect, size, alpha, gold?).
-const BOX_STARS: [(f32, f32, f32, u8, bool); 9] = [
-    (0.80, 0.10, 13.0, 210, false),
-    (0.86, 0.24, 8.0, 170, true),
-    (0.93, 0.09, 10.0, 190, false),
-    (0.74, 0.17, 6.0, 140, false),
-    (0.965, 0.32, 7.0, 160, true),
-    (0.66, 0.07, 5.0, 120, false),
-    (0.89, 0.42, 5.0, 110, false),
-    (0.035, 0.84, 6.0, 120, true),
-    (0.10, 0.93, 4.5, 100, false),
-];
 
 fn draw_chrome(fonts: &mut FontStack, canvas: &mut Canvas, ui: &UiFrame) {
     if ui.playing_movie {
@@ -441,56 +427,26 @@ fn draw_chrome(fonts: &mut FontStack, canvas: &mut Canvas, ui: &UiFrame) {
 
 fn draw_box(canvas: &mut Canvas) {
     let b = DIALOGUE_BOX;
-    canvas.soft_glow(
-        Rect::new(b.x, b.y + 8.0, b.w, b.h),
-        22.0,
-        28.0,
-        Rgba8::new(0, 0, 6, 120),
-    );
-    canvas.fill_rounded_rect(b, 20.0, NAVY_TOP, NAVY_BOTTOM);
-    for &(fx, fy, size, a, gold) in &BOX_STARS {
-        let color = if gold { GOLD } else { SILVER };
-        canvas.sparkle(b.x + b.w * fx, b.y + b.h * fy, size, color.with_alpha(a));
-    }
-    canvas.fade_line(
-        b.x + 60.0,
-        b.y + 2.0,
-        b.w - 120.0,
-        1.0,
-        SILVER.with_alpha(110),
-    );
-    canvas.stroke_rounded_rect(b, 20.0, 1.6, GOLD.with_alpha(210));
-    let inner = b.inset(7.0);
-    canvas.stroke_rounded_rect(inner, 14.0, 1.0, SILVER.with_alpha(72));
-    for (cx, cy) in [
-        (inner.x + 14.0, inner.y + 14.0),
-        (inner.x + inner.w - 14.0, inner.y + 14.0),
-        (inner.x + 14.0, inner.y + inner.h - 14.0),
-        (inner.x + inner.w - 14.0, inner.y + inner.h - 14.0),
-    ] {
-        canvas.fill_diamond(cx, cy, 3.5, GOLD.with_alpha(170));
-    }
+    canvas.fill_rounded_rect(b, 14.0, NAVY_TOP, NAVY_BOTTOM);
+    canvas.stroke_rounded_rect(b, 14.0, 1.0, Rgba8::new(255, 255, 255, 30));
 }
 
 fn draw_nameplate(fonts: &mut FontStack, canvas: &mut Canvas, lang: Language, name: &str) {
     let tw = fonts.measure(lang, name, NAME_PX);
     let plate = Rect::new(
-        DIALOGUE_BOX.x + 46.0,
-        DIALOGUE_BOX.y - 30.0,
-        tw + 92.0,
-        56.0,
+        DIALOGUE_BOX.x + 36.0,
+        DIALOGUE_BOX.y - 28.0,
+        tw + 56.0,
+        52.0,
     );
-    canvas.soft_glow(plate, 12.0, 14.0, GOLD.with_alpha(40));
     canvas.fill_rounded_rect(
         plate,
-        12.0,
-        Rgba8::new(20, 32, 74, 246),
-        Rgba8::new(10, 16, 42, 246),
+        10.0,
+        Rgba8::new(16, 18, 26, 236),
+        Rgba8::new(10, 12, 18, 240),
     );
-    canvas.stroke_rounded_rect(plate, 12.0, 1.6, GOLD.with_alpha(230));
+    canvas.stroke_rounded_rect(plate, 10.0, 1.0, Rgba8::new(255, 255, 255, 36));
     let cy = plate.y + plate.h * 0.5;
-    canvas.fill_diamond(plate.x + 24.0, cy, 5.0, GOLD);
-    canvas.fill_diamond(plate.x + plate.w - 24.0, cy, 5.0, GOLD);
     let lm = fonts.line_metrics(lang, NAME_PX);
     let baseline = cy + (lm.ascent + lm.descent) * 0.5;
     draw_text(
@@ -498,7 +454,7 @@ fn draw_nameplate(fonts: &mut FontStack, canvas: &mut Canvas, lang: Language, na
         canvas,
         lang,
         name.chars(),
-        plate.x + 46.0,
+        plate.x + 28.0,
         baseline,
         NAME_PX,
         NAME,
@@ -517,36 +473,27 @@ fn draw_choice(
     position: usize,
 ) {
     let hot = hovered && choice.enabled;
-    let radius = 14.0;
+    let radius = 10.0;
     if hot {
-        canvas.soft_glow(r, radius, 22.0, GOLD.with_alpha(80));
         canvas.fill_rounded_rect(
             r,
             radius,
-            Rgba8::new(32, 50, 108, 238),
-            Rgba8::new(16, 26, 66, 238),
+            Rgba8::new(34, 38, 52, 238),
+            Rgba8::new(24, 28, 40, 242),
         );
-        canvas.stroke_rounded_rect(r, radius, 2.0, GOLD);
-        canvas.fade_line(
-            r.x + 80.0,
-            r.y + r.h - 9.0,
-            r.w - 160.0,
-            1.0,
-            GOLD.with_alpha(150),
-        );
+        canvas.stroke_rounded_rect(r, radius, 1.4, Rgba8::new(255, 255, 255, 110));
     } else {
-        canvas.soft_glow(r, radius, 14.0, Rgba8::new(0, 0, 8, 90));
         canvas.fill_rounded_rect(
             r,
             radius,
-            Rgba8::new(15, 23, 54, 222),
-            Rgba8::new(8, 12, 33, 228),
+            Rgba8::new(14, 16, 24, 224),
+            Rgba8::new(10, 12, 18, 230),
         );
         canvas.stroke_rounded_rect(
             r,
             radius,
-            1.2,
-            SILVER.with_alpha(if choice.enabled { 120 } else { 55 }),
+            1.0,
+            Rgba8::new(255, 255, 255, if choice.enabled { 36 } else { 18 }),
         );
     }
     let (_, cy) = r.center();
@@ -662,18 +609,17 @@ fn draw_pill(
 fn draw_movie_skip_pill(fonts: &mut FontStack, canvas: &mut Canvas, lang: Language) {
     let text = movie_skip_hint(lang);
     let tw = fonts.measure(lang, text, HINT_PX);
-    let h = 44.0;
-    let w = tw + 52.0;
-    let y = LOGICAL_HEIGHT as f32 - 68.0;
+    let h = 42.0;
+    let w = tw + 48.0;
+    let y = LOGICAL_HEIGHT as f32 - 66.0;
     let r = Rect::new(LOGICAL_WIDTH as f32 - 28.0 - w, y, w, h);
-    canvas.soft_glow(r, h * 0.5, 14.0, Rgba8::new(0, 0, 0, 120));
     canvas.fill_rounded_rect(
         r,
         h * 0.5,
-        Rgba8::new(8, 12, 26, 228),
-        Rgba8::new(4, 7, 18, 238),
+        Rgba8::new(12, 14, 20, 224),
+        Rgba8::new(8, 10, 16, 232),
     );
-    canvas.stroke_rounded_rect(r, h * 0.5, 1.2, GOLD.with_alpha(165));
+    canvas.stroke_rounded_rect(r, h * 0.5, 1.0, Rgba8::new(255, 255, 255, 42));
     let lm = fonts.line_metrics(lang, HINT_PX);
     let baseline = y + h * 0.5 + (lm.ascent + lm.descent) * 0.5;
     draw_text(
@@ -681,7 +627,7 @@ fn draw_movie_skip_pill(fonts: &mut FontStack, canvas: &mut Canvas, lang: Langua
         canvas,
         lang,
         text.chars(),
-        r.x + 26.0,
+        r.x + 24.0,
         baseline,
         HINT_PX,
         TEXT,
@@ -689,22 +635,20 @@ fn draw_movie_skip_pill(fonts: &mut FontStack, canvas: &mut Canvas, lang: Langua
     );
 }
 
-/// Starry-night scrollable backlog modal.
+/// Clean scrollable backlog modal.
 fn draw_backlog(fonts: &mut FontStack, canvas: &mut Canvas, lang: Language, bg: BacklogView) {
     canvas.fill_rect(
         Rect::new(0.0, 0.0, LOGICAL_WIDTH as f32, LOGICAL_HEIGHT as f32),
-        Rgba8::new(4, 7, 20, 224),
+        Rgba8::new(0, 0, 0, 180),
     );
-    let panel = Rect::new(180.0, 80.0, 1560.0, 920.0);
-    canvas.soft_glow(panel, 22.0, 26.0, Rgba8::new(0, 0, 8, 140));
+    let panel = Rect::new(200.0, 80.0, 1520.0, 920.0);
     canvas.fill_rounded_rect(
         panel,
-        22.0,
-        Rgba8::new(13, 21, 50, 240),
-        Rgba8::new(6, 10, 28, 246),
+        14.0,
+        Rgba8::new(16, 18, 24, 244),
+        Rgba8::new(12, 14, 20, 248),
     );
-    canvas.stroke_rounded_rect(panel, 22.0, 1.6, GOLD.with_alpha(210));
-    canvas.stroke_rounded_rect(panel.inset(8.0), 15.0, 1.0, SILVER.with_alpha(64));
+    canvas.stroke_rounded_rect(panel, 14.0, 1.0, Rgba8::new(255, 255, 255, 32));
 
     let header_y = panel.y + 46.0;
     let title = backlog_title(lang);
@@ -717,15 +661,12 @@ fn draw_backlog(fonts: &mut FontStack, canvas: &mut Canvas, lang: Language, bg: 
         panel.x + 48.0,
         header_y + h_lm.ascent * 0.5,
         26.0,
-        NAME,
-        true,
+        TEXT,
+        false,
     );
-    canvas.fade_line(
-        panel.x + 44.0,
-        panel.y + 82.0,
-        panel.w - 88.0,
-        1.2,
-        GOLD.with_alpha(150),
+    canvas.fill_rect(
+        Rect::new(panel.x + 44.0, panel.y + 82.0, panel.w - 88.0, 1.0),
+        Rgba8::new(255, 255, 255, 24),
     );
 
     if bg.entries.is_empty() {

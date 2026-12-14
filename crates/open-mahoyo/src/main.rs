@@ -36,10 +36,6 @@ struct Cli {
     #[arg(long, value_name = "SCRIPT", requires = "game")]
     script: Option<String>,
 
-    /// Launcher UI style override: title | desktop.
-    #[arg(long, value_parser = parse_style)]
-    style: Option<state::LauncherStyle>,
-
     /// Text language override: zh-Hans | zh-Hant | ja | en.
     #[arg(long, value_parser = input::parse_language)]
     lang: Option<Language>,
@@ -104,20 +100,11 @@ fn run(cli: Cli) -> Result<(), String> {
     };
     let opts = app::RunOptions {
         lang_override: cli.lang,
-        style_override: cli.style,
         smoke_frames: cli.smoke_frames,
         fullscreen: cli.fullscreen,
         mute: cli.mute,
     };
     app::run(mode, opts)
-}
-
-fn parse_style(s: &str) -> Result<state::LauncherStyle, String> {
-    match s.to_ascii_lowercase().as_str() {
-        "title" | "vn" => Ok(state::LauncherStyle::Title),
-        "desktop" | "sidebar" => Ok(state::LauncherStyle::Desktop),
-        _ => Err(format!("unknown style `{s}` (expected title or desktop)")),
-    }
 }
 
 fn main() -> ExitCode {

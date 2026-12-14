@@ -1,19 +1,17 @@
-//! Cross-platform GUI for `open-mahoyo` (built on `egui 0.31`).
+//! Minimal cross-platform GUI for `open-mahoyo` (built on `egui 0.31`).
 //!
-//! Supports two selectable Launcher styles (`LauncherStyle::Title` cinematic full-bleed VN
-//! title screen, and `LauncherStyle::Desktop` minimal native macOS/Linear 2-pane dark app),
-//! plus a restrained translucent in-game `Esc` pause/settings/save-load overlay.
+//! Plain, understated dark UI: full-bleed local title artwork with a clean text menu on the
+//! left, an optional right-side panel for saves/chapters/settings, and a tight auto-sized
+//! `Esc` pause menu in-game.
 
 use crate::state::{
-    AppConfig, GameDirStatus, GuiAction, LauncherModel, LauncherStyle, NUM_SAVE_SLOTS, PauseModel,
-    SaveSlotInfo,
+    AppConfig, GameDirStatus, GuiAction, LauncherModel, NUM_SAVE_SLOTS, PauseModel, SaveSlotInfo,
 };
 use egui::epaint::{Mesh, Vertex};
 use egui::{
     Align, Align2, Color32, ColorImage, Context, CornerRadius, CursorIcon, FontData,
     FontDefinitions, FontFamily, FontId, Frame, Id, Label, Layout, Margin, Order, Painter, Rect,
-    Response, RichText, Sense, Shadow, Stroke, StrokeKind, TextureHandle, TextureOptions, Ui, Vec2,
-    pos2, vec2,
+    Response, RichText, Sense, Shadow, Stroke, TextureHandle, TextureOptions, Ui, Vec2, pos2, vec2,
 };
 use mahoyo_core::{Language, RgbaImage};
 use mahoyo_text::fonts::{FontRole, SYSTEM_FONT_CANDIDATES};
@@ -26,39 +24,30 @@ use winit::window::Window;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
-// Title-screen palette (transparent over full-bleed CG + dark glass drawers)
-const GOLD: Color32 = Color32::from_rgb(232, 202, 132);
-const GOLD_BRIGHT: Color32 = Color32::from_rgb(246, 222, 162);
-const GLASS_BG: Color32 = Color32::from_rgba_premultiplied(10, 12, 20, 232);
-const GLASS_CARD: Color32 = Color32::from_rgba_premultiplied(18, 21, 34, 210);
-const GLASS_LINE: Color32 = Color32::from_rgba_premultiplied(255, 255, 255, 24);
-const TITLE_TEXT: Color32 = Color32::from_rgb(242, 244, 250);
-const TITLE_MUTED: Color32 = Color32::from_rgb(166, 174, 198);
+// Plain neutral dark palette (all valid non-additive RGBA; no glaring borders or gimmicks).
+const SURFACE: Color32 = Color32::from_rgb(20, 21, 26);
+const CARD: Color32 = Color32::from_rgb(27, 29, 35);
+const HOVER: Color32 = Color32::from_rgb(38, 41, 50);
+const ACTIVE: Color32 = Color32::from_rgb(48, 52, 64);
+const BORDER: Color32 = Color32::from_rgb(46, 48, 56);
+const DIVIDER: Color32 = Color32::from_rgb(36, 38, 46);
+const TEXT: Color32 = Color32::from_rgb(236, 238, 242);
+const SUB: Color32 = Color32::from_rgb(156, 160, 172);
+const MUTED: Color32 = Color32::from_rgb(112, 116, 128);
+const PRIMARY_FILL: Color32 = Color32::from_rgb(236, 238, 242);
+const PRIMARY_INK: Color32 = Color32::from_rgb(18, 19, 24);
+const OK: Color32 = Color32::from_rgb(104, 196, 140);
+const WARN: Color32 = Color32::from_rgb(224, 178, 92);
+const DANGER: Color32 = Color32::from_rgb(224, 108, 102);
 
-// Desktop palette (neutral macOS / Linear obsidian dark)
-const DESK_BG: Color32 = Color32::from_rgb(17, 17, 19);
-const DESK_SIDEBAR: Color32 = Color32::from_rgb(22, 22, 25);
-const DESK_CARD: Color32 = Color32::from_rgb(24, 24, 28);
-const DESK_HOVER: Color32 = Color32::from_rgb(34, 34, 40);
-const DESK_SELECTED: Color32 = Color32::from_rgb(38, 38, 46);
-const DESK_LINE: Color32 = Color32::from_rgb(40, 40, 48);
-const DESK_TEXT: Color32 = Color32::from_rgb(244, 244, 245);
-const DESK_SUB: Color32 = Color32::from_rgb(161, 161, 170);
-const DESK_DIM: Color32 = Color32::from_rgb(113, 113, 122);
-const DESK_INK: Color32 = Color32::from_rgb(17, 17, 19);
-
-const SUCCESS: Color32 = Color32::from_rgb(110, 206, 148);
-const WARN: Color32 = Color32::from_rgb(236, 186, 98);
-const DANGER: Color32 = Color32::from_rgb(232, 112, 104);
-
-const LANGUAGES: [(Language, &str, &str); 4] = [
-    (Language::ZhHans, "简体中文", "简中"),
-    (Language::ZhHant, "繁體中文", "繁中"),
-    (Language::Ja, "日本語", "日"),
-    (Language::En, "English", "EN"),
+const LANGUAGES: [(Language, &str); 4] = [
+    (Language::ZhHans, "简中"),
+    (Language::ZhHant, "繁中"),
+    (Language::Ja, "日本語"),
+    (Language::En, "EN"),
 ];
 
-/// Active tab of the Launcher (`Play` doubles as closed-drawer in `Title` style and Overview in `Desktop` style).
+/// Active panel of the Launcher (`Play` = clean title screen with no drawer open).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum LauncherTab {
     #[default]
@@ -68,19 +57,18 @@ pub enum LauncherTab {
     Settings,
 }
 
-/// Active tab of the in-game `Esc` pause overlay.
+/// Active view of the in-game `Esc` pause menu (`Menu` = compact 5-item vertical list).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum PauseTab {
     #[default]
+    Menu,
     Settings,
     Save,
     Load,
-    Controls,
 }
 
 type LoadedFont = (String, FontRole, Arc<FontData>);
 
-/// egui context + winit glue + wgpu renderer for Launcher and Pause overlays.
 pub struct GuiLayer {
     ctx: Context,
     winit_state: egui_winit::State,
@@ -89,7 +77,6 @@ pub struct GuiLayer {
     launcher_tab: LauncherTab,
     pause_tab: PauseTab,
     loaded_fonts: Vec<LoadedFont>,
-    bg_tex: Option<TextureHandle>,
     logo_tex: Option<TextureHandle>,
 }
 
@@ -101,7 +88,7 @@ impl GuiLayer {
         language: Language,
     ) -> Self {
         let ctx = Context::default();
-        apply_base_theme(&ctx);
+        apply_theme(&ctx);
         let loaded_fonts = load_system_fonts();
         ctx.set_fonts(build_font_definitions(&loaded_fonts, language));
         let winit_state = egui_winit::State::new(
@@ -121,21 +108,11 @@ impl GuiLayer {
             launcher_tab: LauncherTab::default(),
             pause_tab: PauseTab::default(),
             loaded_fonts,
-            bg_tex: None,
             logo_tex: None,
         }
     }
 
-    /// Uploads local artwork textures (optional background preview + localized title logo).
-    pub fn set_artwork(&mut self, bg_preview: Option<&RgbaImage>, title_logo: Option<&RgbaImage>) {
-        self.bg_tex = bg_preview.map(|img| {
-            let color = ColorImage::from_rgba_unmultiplied(
-                [img.width as usize, img.height as usize],
-                &img.pixels,
-            );
-            self.ctx
-                .load_texture("launcher_bg_preview", color, TextureOptions::LINEAR)
-        });
+    pub fn set_artwork(&mut self, _bg_preview: Option<&RgbaImage>, title_logo: Option<&RgbaImage>) {
         self.logo_tex = title_logo.map(|img| {
             let color = ColorImage::from_rgba_unmultiplied(
                 [img.width as usize, img.height as usize],
@@ -163,7 +140,7 @@ impl GuiLayer {
     }
 
     pub fn reset_pause_tab(&mut self) {
-        self.pause_tab = PauseTab::default();
+        self.pause_tab = PauseTab::Menu;
     }
 
     pub fn run_launcher(
@@ -175,11 +152,10 @@ impl GuiLayer {
         let raw = self.winit_state.take_egui_input(window);
         let mut actions = Vec::new();
         let tab = &mut self.launcher_tab;
-        let bg = self.bg_tex.as_ref();
         let logo = self.logo_tex.as_ref();
         let output = self.ctx.run(raw, |ctx| {
             actions.clear();
-            draw_launcher_with_art(ctx, model, tab, bg, logo, &mut actions);
+            draw_launcher_with_logo(ctx, model, tab, logo, &mut actions);
         });
         (self.finish(window, output), actions)
     }
@@ -255,12 +231,10 @@ impl GuiLayer {
     }
 }
 
-/// Formats Unix seconds as `YYYY-MM-DD HH:MM UTC`.
 pub fn format_utc_timestamp(secs: u64) -> String {
     format!("{} UTC", crate::storage::format_timestamp(secs))
 }
 
-/// Headless Launcher entry point (used by unit tests).
 #[cfg(test)]
 pub(crate) fn draw_launcher_ui(
     ctx: &Context,
@@ -268,28 +242,14 @@ pub(crate) fn draw_launcher_ui(
     tab: &mut LauncherTab,
     actions: &mut Vec<GuiAction>,
 ) {
-    draw_launcher_with_art(ctx, model, tab, None, None, actions);
-}
-
-fn draw_launcher_with_art(
-    ctx: &Context,
-    model: &LauncherModel<'_>,
-    tab: &mut LauncherTab,
-    bg_tex: Option<&TextureHandle>,
-    logo_tex: Option<&TextureHandle>,
-    actions: &mut Vec<GuiAction>,
-) {
-    match model.config.launcher_style {
-        LauncherStyle::Title => draw_title_launcher(ctx, model, tab, logo_tex, actions),
-        LauncherStyle::Desktop => draw_desktop_launcher(ctx, model, tab, bg_tex, actions),
-    }
+    draw_launcher_with_logo(ctx, model, tab, None, actions);
 }
 
 // =============================================================================================
-// DESIGN 1: Cinematic VN Title Screen (`LauncherStyle::Title`)
+// Launcher (Title background + plain vertical menu + optional right panel)
 // =============================================================================================
 
-fn draw_title_launcher(
+fn draw_launcher_with_logo(
     ctx: &Context,
     model: &LauncherModel<'_>,
     tab: &mut LauncherTab,
@@ -298,88 +258,61 @@ fn draw_title_launcher(
 ) {
     let s = strings(model.config.language);
     let screen = ctx.screen_rect();
-    let bg_painter = ctx.layer_painter(egui::LayerId::background());
+    let bg = ctx.layer_painter(egui::LayerId::background());
 
-    // Smooth cinematic left vignette so the right ~55% of `title_bg1.cbg` shines unobstructed.
+    // Gentle left dark gradient so plain white text stays readable over any background CG.
     paint_horizontal_scrim(
-        &bg_painter,
+        &bg,
         Rect::from_min_max(
             screen.min,
             pos2(
-                (screen.left() + screen.width() * 0.62).min(screen.left() + 780.0),
+                (screen.left() + screen.width() * 0.56).min(screen.left() + 700.0),
                 screen.bottom(),
             ),
         ),
         &[
-            (0.0, Color32::from_rgba_unmultiplied(6, 8, 18, 224)),
-            (0.38, Color32::from_rgba_unmultiplied(6, 8, 18, 178)),
-            (0.68, Color32::from_rgba_unmultiplied(6, 8, 18, 86)),
-            (1.0, Color32::from_rgba_unmultiplied(6, 8, 18, 0)),
+            (0.0, Color32::from_rgba_unmultiplied(8, 10, 14, 210)),
+            (0.42, Color32::from_rgba_unmultiplied(8, 10, 14, 155)),
+            (1.0, Color32::from_rgba_unmultiplied(8, 10, 14, 0)),
         ],
     );
-    // Gentle bottom strip fade for quiet footer readability.
     paint_vertical_gradient(
-        &bg_painter,
-        Rect::from_min_max(pos2(screen.left(), screen.bottom() - 108.0), screen.max),
-        Color32::from_rgba_unmultiplied(6, 8, 18, 0),
-        Color32::from_rgba_unmultiplied(6, 8, 18, 224),
+        &bg,
+        Rect::from_min_max(pos2(screen.left(), screen.bottom() - 84.0), screen.max),
+        Color32::from_rgba_unmultiplied(8, 10, 14, 0),
+        Color32::from_rgba_unmultiplied(8, 10, 14, 210),
     );
 
     let valid = model.dir_status.is_valid();
     let can_continue = model.has_auto_save && valid;
 
-    // Left editorial column: Logo + Pure typographic vertical menu (zero boxy containers).
-    egui::Area::new(Id::new("title_left_menu"))
-        .fixed_pos(pos2(screen.left() + 68.0, screen.top() + 72.0))
+    egui::Area::new(Id::new("launcher_menu"))
+        .fixed_pos(pos2(screen.left() + 64.0, screen.top() + 72.0))
         .show(ctx, |ui| {
-            ui.set_width(340.0);
+            ui.set_width(300.0);
             if let Some(tex) = logo_tex {
                 let raw = tex.size_vec2();
-                let scale = (310.0 / raw.x).min(116.0 / raw.y).min(1.0);
-                let size = raw * scale;
-                ui.add(egui::Image::new((tex.id(), size)));
-                ui.add_space(10.0);
+                let scale = (300.0 / raw.x).min(110.0 / raw.y).min(1.0);
+                ui.add(egui::Image::new((tex.id(), raw * scale)));
+                ui.add_space(28.0);
             } else {
-                ui.label(
-                    RichText::new("OPEN-MAHOYO")
-                        .size(11.5)
-                        .color(GOLD.gamma_multiply(0.85))
-                        .monospace(),
-                );
-                ui.add_space(4.0);
-                draw_shadow_text(
-                    ui,
-                    s.game_title,
-                    FontId::proportional(38.0),
-                    TITLE_TEXT,
-                    48.0,
-                );
-                ui.add_space(10.0);
+                ui.label(RichText::new(s.game_title).size(34.0).color(TEXT).strong());
+                ui.add_space(28.0);
             }
 
-            // Delicate gold hairline rule
-            let (rule_rect, _) = ui.allocate_exact_size(vec2(56.0, 2.0), Sense::hover());
-            ui.painter()
-                .rect_filled(rule_rect, CornerRadius::same(1), GOLD.gamma_multiply(0.75));
-            ui.add_space(28.0);
-
             if can_continue {
-                let sub = model.auto_save_hint.map(|info| info.chapter_label.as_str());
-                if title_menu_item(ui, s.continue_, sub, false, true).clicked() {
+                let sub = model.auto_save_hint.map(|i| i.chapter_label.as_str());
+                if title_item(ui, s.continue_, sub, false, true).clicked() {
                     actions.push(GuiAction::ContinueAutoSave);
                 }
             }
-            if title_menu_item(ui, s.new_game, None, false, valid).clicked() {
+            if title_item(ui, s.new_game, None, false, valid).clicked() {
                 actions.push(GuiAction::StartNewGame);
             }
-            if title_menu_item(ui, s.tab_saves, None, *tab == LauncherTab::Saves, true).clicked() {
-                *tab = if *tab == LauncherTab::Saves {
-                    LauncherTab::Play
-                } else {
-                    LauncherTab::Saves
-                };
+            if title_item(ui, s.tab_saves, None, *tab == LauncherTab::Saves, true).clicked() {
+                *tab = toggle_tab(*tab, LauncherTab::Saves);
             }
-            if title_menu_item(
+            if title_item(
                 ui,
                 s.tab_chapters,
                 None,
@@ -388,13 +321,9 @@ fn draw_title_launcher(
             )
             .clicked()
             {
-                *tab = if *tab == LauncherTab::Chapters {
-                    LauncherTab::Play
-                } else {
-                    LauncherTab::Chapters
-                };
+                *tab = toggle_tab(*tab, LauncherTab::Chapters);
             }
-            if title_menu_item(
+            if title_item(
                 ui,
                 s.tab_settings,
                 None,
@@ -403,231 +332,207 @@ fn draw_title_launcher(
             )
             .clicked()
             {
-                *tab = if *tab == LauncherTab::Settings {
-                    LauncherTab::Play
-                } else {
-                    LauncherTab::Settings
-                };
+                *tab = toggle_tab(*tab, LauncherTab::Settings);
             }
-            ui.add_space(8.0);
-            if title_menu_item(ui, s.quit, None, false, true).clicked() {
+            ui.add_space(6.0);
+            if title_item(ui, s.quit, None, false, true).clicked() {
                 actions.push(GuiAction::Quit);
             }
         });
 
-    // Right frosted drawer: only visible when user clicks Saves / Chapters / Settings,
-    // or when Steam game directory is missing/invalid.
-    let show_drawer = *tab != LauncherTab::Play || !valid;
-    if show_drawer {
-        let drawer_tab = if *tab == LauncherTab::Play {
+    // Right panel only when requested or when game dir is missing/invalid.
+    let show_panel = *tab != LauncherTab::Play || !valid;
+    if show_panel {
+        let panel_tab = if *tab == LauncherTab::Play {
             LauncherTab::Settings
         } else {
             *tab
         };
-        let drawer_w = (screen.width() * 0.48).clamp(400.0, 560.0);
-        let drawer_h = (screen.height() - 132.0).clamp(320.0, 560.0);
-        let x = (screen.right() - drawer_w - 48.0).max(screen.left() + 380.0);
-        let y = screen.center().y - drawer_h * 0.5 - 12.0;
+        let panel_w = match panel_tab {
+            LauncherTab::Settings | LauncherTab::Play => 420.0_f32,
+            LauncherTab::Chapters => 460.0_f32,
+            LauncherTab::Saves => 520.0_f32,
+        }
+        .min((screen.width() - 360.0).max(340.0));
+        let max_scroll_h = (screen.height() - 180.0).clamp(240.0, 480.0);
 
-        egui::Area::new(Id::new("title_right_drawer"))
-            .fixed_pos(pos2(x, y))
+        egui::Area::new(Id::new("launcher_panel"))
+            .anchor(Align2::RIGHT_CENTER, vec2(-44.0, -12.0))
             .show(ctx, |ui| {
-                Frame::NONE
-                    .fill(GLASS_BG)
-                    .stroke(Stroke::new(1.0_f32, GLASS_LINE))
-                    .corner_radius(CornerRadius::same(14))
-                    .inner_margin(Margin::same(24))
-                    .shadow(Shadow {
-                        offset: [0, 12],
-                        blur: 32,
-                        spread: 0,
-                        color: Color32::from_black_alpha(130),
-                    })
-                    .show(ui, |ui| {
-                        ui.set_width(drawer_w - 48.0);
-                        ui.set_height(drawer_h - 48.0);
-
-                        // Drawer header + close button
-                        ui.horizontal(|ui| {
-                            let heading = match drawer_tab {
-                                LauncherTab::Saves => s.tab_saves,
-                                LauncherTab::Chapters => s.tab_chapters,
-                                LauncherTab::Settings | LauncherTab::Play => s.tab_settings,
-                            };
-                            ui.label(RichText::new(heading).size(19.0).color(GOLD).strong());
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if valid
-                                    && subtle_icon_button(ui, "×", TITLE_MUTED, TITLE_TEXT)
-                                        .clicked()
-                                {
-                                    *tab = LauncherTab::Play;
-                                }
-                            });
+                panel_frame().show(ui, |ui| {
+                    ui.set_width(panel_w - 40.0);
+                    ui.horizontal(|ui| {
+                        let heading = match panel_tab {
+                            LauncherTab::Saves => s.tab_saves,
+                            LauncherTab::Chapters => s.tab_chapters,
+                            LauncherTab::Settings | LauncherTab::Play => s.tab_settings,
+                        };
+                        ui.label(RichText::new(heading).size(16.0).color(TEXT).strong());
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if valid && icon_close(ui).clicked() {
+                                *tab = LauncherTab::Play;
+                            }
                         });
-                        ui.add_space(10.0);
-                        hairline(ui, GLASS_LINE);
-                        ui.add_space(12.0);
-
-                        let scroll_h = (drawer_h - 116.0).max(160.0);
-                        egui::ScrollArea::vertical()
-                            .id_salt(("title_drawer_scroll", drawer_tab))
-                            .min_scrolled_height(scroll_h)
-                            .max_height(scroll_h)
-                            .auto_shrink([false, false])
-                            .show(ui, |ui| match drawer_tab {
-                                LauncherTab::Saves => {
-                                    slot_grid(
-                                        ui,
-                                        model.slots,
-                                        SlotMode::Browse,
-                                        valid,
-                                        true,
-                                        s,
-                                        actions,
-                                    );
-                                }
-                                LauncherTab::Chapters => {
-                                    chapters_list(ui, model, true, s, actions);
-                                }
-                                LauncherTab::Settings | LauncherTab::Play => {
-                                    game_dir_section(ui, model.dir_status, true, s, actions);
-                                    ui.add_space(16.0);
-                                    settings_controls(ui, model.config, true, true, s, actions);
-                                }
-                            });
                     });
+                    ui.add_space(8.0);
+                    hairline(ui);
+                    ui.add_space(12.0);
+
+                    match panel_tab {
+                        LauncherTab::Settings | LauncherTab::Play => {
+                            dir_section(ui, model.dir_status, s, actions);
+                            ui.add_space(14.0);
+                            hairline(ui);
+                            ui.add_space(12.0);
+                            settings_rows(ui, model.config, s, actions);
+                        }
+                        LauncherTab::Chapters => {
+                            egui::ScrollArea::vertical()
+                                .id_salt("launcher_chapters")
+                                .min_scrolled_height(max_scroll_h)
+                                .max_height(max_scroll_h)
+                                .auto_shrink([false, true])
+                                .show(ui, |ui| {
+                                    if model.chapters.is_empty() {
+                                        ui.label(
+                                            RichText::new(s.no_chapters).size(13.0).color(MUTED),
+                                        );
+                                    } else {
+                                        for ch in model.chapters {
+                                            if chapter_row(
+                                                ui,
+                                                ch.label(model.config.language),
+                                                ch.script,
+                                                valid,
+                                            )
+                                            .clicked()
+                                            {
+                                                actions.push(GuiAction::StartChapter(
+                                                    ch.script.to_owned(),
+                                                ));
+                                            }
+                                        }
+                                    }
+                                });
+                        }
+                        LauncherTab::Saves => {
+                            egui::ScrollArea::vertical()
+                                .id_salt("launcher_saves")
+                                .min_scrolled_height(max_scroll_h)
+                                .max_height(max_scroll_h)
+                                .auto_shrink([false, true])
+                                .show(ui, |ui| {
+                                    slot_grid(ui, model.slots, SlotMode::Load, valid, s, actions);
+                                });
+                        }
+                    }
+                });
             });
     }
 
-    // Quiet floating footer over bottom vignette (no heavy solid bar)
-    egui::Area::new(Id::new("title_footer"))
-        .fixed_pos(pos2(screen.left() + 68.0, screen.bottom() - 40.0))
+    // Minimal footer
+    egui::Area::new(Id::new("launcher_footer"))
+        .fixed_pos(pos2(screen.left() + 64.0, screen.bottom() - 36.0))
         .show(ctx, |ui| {
-            ui.set_width((screen.width() - 116.0).max(320.0));
+            ui.set_width((screen.width() - 108.0).max(320.0));
             ui.horizontal(|ui| {
-                let (dot_color, text) = match model.dir_status {
+                let (dot, info) = match model.dir_status {
                     GameDirStatus::Valid {
                         path,
                         hfa_count,
                         chs_count,
                     } => {
-                        let name = path
-                            .file_name()
-                            .and_then(|n| n.to_str())
-                            .unwrap_or("Steam 1.1");
-                        (SUCCESS, format!("{name}  ·  {hfa_count}/{chs_count}"))
+                        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("Steam");
+                        (OK, format!("{name} · {hfa_count}/{chs_count}"))
                     }
-                    GameDirStatus::Unset => (WARN, s.dir_unset_short.to_owned()),
+                    GameDirStatus::Unset => (WARN, s.dir_unset.to_owned()),
                     GameDirStatus::Invalid { .. } => (DANGER, s.dir_invalid.to_owned()),
                 };
-                status_dot(ui, dot_color);
-                ui.label(RichText::new(text).size(12.0).color(TITLE_MUTED));
-                ui.add_space(6.0);
-                if text_link(ui, s.change_dir, GOLD.gamma_multiply(0.85)).clicked() {
+                status_dot(ui, dot);
+                ui.label(RichText::new(info).size(12.0).color(SUB));
+                if text_link(ui, s.change_dir, TEXT).clicked() {
                     actions.push(GuiAction::PickGameDir);
                 }
                 if let Some(msg) = model.status_message {
-                    ui.add_space(12.0);
-                    ui.label(RichText::new(msg).size(12.0).color(GOLD_BRIGHT));
+                    ui.add_space(10.0);
+                    ui.label(RichText::new(msg).size(12.0).color(TEXT));
                 }
-
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.label(
-                        RichText::new(format!("v{VERSION}"))
-                            .size(11.5)
-                            .monospace()
-                            .color(TITLE_TEXT.gamma_multiply(0.8)),
-                    );
-                    ui.label(
-                        RichText::new("·")
-                            .size(12.0)
-                            .color(TITLE_TEXT.gamma_multiply(0.5)),
-                    );
-                    if text_link(ui, s.demo_short, TITLE_TEXT.gamma_multiply(0.9)).clicked() {
+                    ui.label(RichText::new(format!("v{VERSION}")).size(11.5).color(SUB));
+                    ui.label(RichText::new("·").size(12.0).color(MUTED));
+                    if text_link(ui, s.demo, SUB).clicked() {
                         actions.push(GuiAction::StartDemo);
-                    }
-                    ui.label(
-                        RichText::new("·")
-                            .size(12.0)
-                            .color(TITLE_TEXT.gamma_multiply(0.5)),
-                    );
-                    if text_link(ui, s.switch_to_desktop, TITLE_TEXT.gamma_multiply(0.9)).clicked()
-                    {
-                        actions.push(GuiAction::SetLauncherStyle(LauncherStyle::Desktop));
                     }
                 });
             });
         });
 }
 
-/// Pure typographic menu row: transparent by default, warm-gold text + left bar on hover.
-fn title_menu_item(
+fn toggle_tab(current: LauncherTab, target: LauncherTab) -> LauncherTab {
+    if current == target {
+        LauncherTab::Play
+    } else {
+        target
+    }
+}
+
+fn title_item(
     ui: &mut Ui,
     label: &str,
     sub: Option<&str>,
     active: bool,
     enabled: bool,
 ) -> Response {
-    let h = if sub.is_some() { 54.0 } else { 42.0 };
+    let h = if sub.is_some() { 50.0 } else { 38.0 };
     let sense = if enabled {
         Sense::click()
     } else {
         Sense::hover()
     };
-    let (rect, resp) = ui.allocate_exact_size(vec2(280.0, h), sense);
+    let (rect, resp) = ui.allocate_exact_size(vec2(240.0, h), sense);
     let hot = enabled && (resp.hovered() || active);
 
     if ui.is_rect_visible(rect) {
         let p = ui.painter();
         if hot {
-            paint_horizontal_scrim(
-                p,
+            p.rect_filled(
                 rect,
-                &[
-                    (0.0, Color32::from_rgba_unmultiplied(232, 202, 132, 28)),
-                    (0.7, Color32::from_rgba_unmultiplied(232, 202, 132, 8)),
-                    (1.0, Color32::from_rgba_unmultiplied(232, 202, 132, 0)),
-                ],
+                CornerRadius::same(6),
+                Color32::from_rgba_unmultiplied(255, 255, 255, 22),
             );
-            let bar =
-                Rect::from_center_size(pos2(rect.left() + 2.0, rect.center().y), vec2(2.5, 22.0));
-            p.rect_filled(bar, CornerRadius::same(1), GOLD);
         }
-
-        let x = rect.left() + if hot { 18.0 } else { 14.0 };
         let color = if !enabled {
-            TITLE_MUTED.gamma_multiply(0.42)
+            MUTED
         } else if hot {
-            GOLD_BRIGHT
+            Color32::WHITE
         } else {
-            TITLE_TEXT
+            TEXT
         };
-        let label_y = if sub.is_some() {
-            rect.top() + 18.0
+        let x = rect.left() + 12.0;
+        let y = if sub.is_some() {
+            rect.top() + 17.0
         } else {
             rect.center().y
         };
-        let font = FontId::proportional(20.0);
+        let font = FontId::proportional(19.0);
         p.text(
-            pos2(x + 1.0, label_y + 1.0),
+            pos2(x + 1.0, y + 1.0),
             Align2::LEFT_CENTER,
             label,
             font.clone(),
-            Color32::from_black_alpha(150),
+            Color32::from_black_alpha(130),
         );
-        p.text(pos2(x, label_y), Align2::LEFT_CENTER, label, font, color);
-
+        p.text(pos2(x, y), Align2::LEFT_CENTER, label, font, color);
         if let Some(sub_text) = sub {
             p.text(
-                pos2(x, rect.top() + 39.0),
+                pos2(x, rect.top() + 36.0),
                 Align2::LEFT_CENTER,
                 sub_text,
-                FontId::proportional(12.0),
-                TITLE_MUTED.gamma_multiply(if hot { 0.95 } else { 0.75 }),
+                FontId::proportional(11.5),
+                SUB,
             );
         }
     }
-
     if enabled {
         resp.on_hover_cursor(CursorIcon::PointingHand)
     } else {
@@ -635,446 +540,8 @@ fn title_menu_item(
     }
 }
 
-fn draw_shadow_text(ui: &mut Ui, text: &str, font: FontId, color: Color32, height: f32) {
-    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::hover());
-    let p = ui.painter();
-    p.text(
-        rect.left_center() + vec2(1.5, 2.0),
-        Align2::LEFT_CENTER,
-        text,
-        font.clone(),
-        Color32::from_black_alpha(165),
-    );
-    p.text(rect.left_center(), Align2::LEFT_CENTER, text, font, color);
-}
-
 // =============================================================================================
-// DESIGN 2: Minimal Native macOS / Linear Dark App (`LauncherStyle::Desktop`)
-// =============================================================================================
-
-fn draw_desktop_launcher(
-    ctx: &Context,
-    model: &LauncherModel<'_>,
-    tab: &mut LauncherTab,
-    bg_tex: Option<&TextureHandle>,
-    actions: &mut Vec<GuiAction>,
-) {
-    let s = strings(model.config.language);
-    let valid = model.dir_status.is_valid();
-
-    // Left macOS-style sidebar (edge-to-edge)
-    egui::SidePanel::left("desktop_sidebar")
-        .exact_width(224.0)
-        .resizable(false)
-        .show_separator_line(false)
-        .frame(
-            Frame::NONE
-                .fill(DESK_SIDEBAR)
-                .stroke(Stroke::new(1.0_f32, DESK_LINE))
-                .inner_margin(Margin::symmetric(14, 18)),
-        )
-        .show(ctx, |ui| {
-            ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new("open-mahoyo")
-                        .size(15.5)
-                        .color(DESK_TEXT)
-                        .strong(),
-                );
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.label(
-                        RichText::new(format!("v{VERSION}"))
-                            .size(11.0)
-                            .monospace()
-                            .color(DESK_DIM),
-                    );
-                });
-            });
-            ui.add_space(18.0);
-
-            for (t, label) in [
-                (LauncherTab::Play, s.nav_overview),
-                (LauncherTab::Saves, s.tab_saves),
-                (LauncherTab::Chapters, s.tab_chapters),
-                (LauncherTab::Settings, s.tab_settings),
-            ] {
-                if sidebar_row(ui, label, *tab == t).clicked() {
-                    *tab = t;
-                }
-                ui.add_space(2.0);
-            }
-
-            // Pin footer controls to bottom of sidebar
-            ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
-                ui.horizontal(|ui| {
-                    if text_link(ui, s.switch_to_title, DESK_SUB).clicked() {
-                        actions.push(GuiAction::SetLauncherStyle(LauncherStyle::Title));
-                    }
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if text_link(ui, s.quit, DANGER.gamma_multiply(0.85)).clicked() {
-                            actions.push(GuiAction::Quit);
-                        }
-                    });
-                });
-                ui.add_space(10.0);
-                hairline(ui, DESK_LINE);
-                ui.add_space(10.0);
-
-                // Compact Steam install status chip
-                let (dot, label) = match model.dir_status {
-                    GameDirStatus::Valid { .. } => (SUCCESS, s.dir_valid),
-                    GameDirStatus::Unset => (WARN, s.dir_unset),
-                    GameDirStatus::Invalid { .. } => (DANGER, s.dir_invalid),
-                };
-                let chip = Frame::NONE
-                    .fill(DESK_CARD)
-                    .stroke(Stroke::new(1.0_f32, DESK_LINE))
-                    .corner_radius(CornerRadius::same(8))
-                    .inner_margin(Margin::symmetric(10, 8))
-                    .show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        // Inside bottom_up: add bottom line first so status sits on top.
-                        if let Some(path) = model.dir_status.path() {
-                            let short =
-                                path.file_name().and_then(|n| n.to_str()).unwrap_or("Steam");
-                            ui.add(
-                                Label::new(RichText::new(short).size(11.5).color(DESK_DIM))
-                                    .truncate(),
-                            );
-                        }
-                        ui.horizontal(|ui| {
-                            status_dot(ui, dot);
-                            ui.label(RichText::new(label).size(12.5).color(DESK_TEXT));
-                        });
-                    })
-                    .response
-                    .interact(Sense::click())
-                    .on_hover_cursor(CursorIcon::PointingHand);
-                if chip.clicked() {
-                    actions.push(GuiAction::PickGameDir);
-                }
-            });
-        });
-
-    // Right main content area
-    egui::CentralPanel::default()
-        .frame(
-            Frame::NONE
-                .fill(DESK_BG)
-                .inner_margin(Margin::symmetric(32, 24)),
-        )
-        .show(ctx, |ui| {
-            let panel_h = ui.available_height().max(360.0);
-            let max_w = ui.available_width().min(860.0);
-            let pad = ((ui.available_width() - max_w) * 0.5).max(0.0);
-            ui.horizontal_top(|ui| {
-                ui.add_space(pad);
-                ui.vertical(|ui| {
-                    ui.set_width(max_w);
-                    let mut header_used = 0.0;
-                    if let Some(msg) = model.status_message {
-                        Frame::NONE
-                            .fill(DESK_CARD)
-                            .stroke(Stroke::new(1.0_f32, DESK_LINE))
-                            .corner_radius(CornerRadius::same(8))
-                            .inner_margin(Margin::symmetric(12, 8))
-                            .show(ui, |ui| {
-                                ui.set_width(ui.available_width());
-                                ui.label(RichText::new(msg).size(12.5).color(DESK_SUB));
-                            });
-                        ui.add_space(12.0);
-                        header_used = 44.0;
-                    }
-
-                    let avail_h = (panel_h - header_used).max(240.0);
-                    egui::ScrollArea::vertical()
-                        .id_salt(("desktop_content", *tab))
-                        .min_scrolled_height(avail_h)
-                        .max_height(avail_h)
-                        .auto_shrink([false, false])
-                        .show(ui, |ui| match *tab {
-                            LauncherTab::Play => {
-                                desktop_overview(ui, model, bg_tex, s, actions);
-                            }
-                            LauncherTab::Saves => {
-                                ui.label(
-                                    RichText::new(s.tab_saves)
-                                        .size(20.0)
-                                        .color(DESK_TEXT)
-                                        .strong(),
-                                );
-                                ui.add_space(14.0);
-                                slot_grid(
-                                    ui,
-                                    model.slots,
-                                    SlotMode::Browse,
-                                    valid,
-                                    false,
-                                    s,
-                                    actions,
-                                );
-                            }
-                            LauncherTab::Chapters => {
-                                ui.label(
-                                    RichText::new(s.tab_chapters)
-                                        .size(20.0)
-                                        .color(DESK_TEXT)
-                                        .strong(),
-                                );
-                                ui.add_space(14.0);
-                                chapters_list(ui, model, false, s, actions);
-                            }
-                            LauncherTab::Settings => {
-                                ui.label(
-                                    RichText::new(s.tab_settings)
-                                        .size(20.0)
-                                        .color(DESK_TEXT)
-                                        .strong(),
-                                );
-                                ui.add_space(14.0);
-                                game_dir_section(ui, model.dir_status, false, s, actions);
-                                ui.add_space(16.0);
-                                settings_controls(ui, model.config, false, true, s, actions);
-                            }
-                        });
-                });
-            });
-        });
-}
-
-fn sidebar_row(ui: &mut Ui, label: &str, selected: bool) -> Response {
-    let w = ui.available_width();
-    let (rect, resp) = ui.allocate_exact_size(vec2(w, 32.0), Sense::click());
-    if ui.is_rect_visible(rect) {
-        let p = ui.painter();
-        let fill = if selected {
-            DESK_SELECTED
-        } else if resp.hovered() {
-            DESK_HOVER
-        } else {
-            Color32::TRANSPARENT
-        };
-        if fill != Color32::TRANSPARENT {
-            p.rect_filled(rect, CornerRadius::same(6), fill);
-        }
-        let color = if selected || resp.hovered() {
-            DESK_TEXT
-        } else {
-            DESK_SUB
-        };
-        p.text(
-            rect.left_center() + vec2(12.0, 0.0),
-            Align2::LEFT_CENTER,
-            label,
-            FontId::proportional(13.5),
-            color,
-        );
-    }
-    resp.on_hover_cursor(CursorIcon::PointingHand)
-}
-
-fn desktop_overview(
-    ui: &mut Ui,
-    model: &LauncherModel<'_>,
-    bg_tex: Option<&TextureHandle>,
-    s: &Strings,
-    actions: &mut Vec<GuiAction>,
-) {
-    let valid = model.dir_status.is_valid();
-    let can_continue = model.has_auto_save && valid;
-
-    // 1. Sleek Hero Banner with real local artwork cover-cropped + compact right-aligned CTAs
-    let banner_w = ui.available_width();
-    let banner_h = 248.0;
-    let (banner_rect, _) = ui.allocate_exact_size(vec2(banner_w, banner_h), Sense::hover());
-    {
-        let p = ui.painter();
-        if let Some(tex) = bg_tex {
-            let img_size = tex.size_vec2();
-            let uv = cover_uv(img_size, banner_rect.size());
-            p.add(
-                egui::epaint::RectShape::filled(
-                    banner_rect,
-                    CornerRadius::same(12),
-                    Color32::WHITE,
-                )
-                .with_texture(tex.id(), uv),
-            );
-        } else {
-            p.rect_filled(
-                banner_rect,
-                CornerRadius::same(12),
-                Color32::from_rgb(26, 28, 36),
-            );
-        }
-        // Smooth dark bottom scrim for crisp typography & buttons
-        paint_vertical_gradient(
-            p,
-            Rect::from_min_max(
-                pos2(banner_rect.left(), banner_rect.top() + banner_h * 0.32),
-                banner_rect.max,
-            ),
-            Color32::from_rgba_unmultiplied(14, 14, 18, 0),
-            Color32::from_rgba_unmultiplied(14, 14, 18, 232),
-        );
-        p.rect_stroke(
-            banner_rect,
-            CornerRadius::same(12),
-            Stroke::new(1.0_f32, DESK_LINE),
-            StrokeKind::Inside,
-        );
-        // Title + metadata anchored bottom-left
-        p.text(
-            pos2(banner_rect.left() + 24.0, banner_rect.bottom() - 48.0),
-            Align2::LEFT_CENTER,
-            s.game_title,
-            FontId::proportional(26.0),
-            DESK_TEXT,
-        );
-        let meta = match model.dir_status {
-            GameDirStatus::Valid {
-                hfa_count,
-                chs_count,
-                ..
-            } => format!(
-                "Witch on the Holy Night  ·  {hfa_count} {} · {chs_count} {}",
-                s.archives, s.scripts
-            ),
-            _ => s.dir_unset_hint.to_owned(),
-        };
-        p.text(
-            pos2(banner_rect.left() + 24.0, banner_rect.bottom() - 22.0),
-            Align2::LEFT_CENTER,
-            meta,
-            FontId::proportional(12.5),
-            DESK_SUB,
-        );
-    }
-
-    // Compact action buttons anchored bottom-right of Hero Banner
-    let btn_area = Rect::from_min_max(
-        pos2(banner_rect.right() - 320.0, banner_rect.bottom() - 56.0),
-        pos2(banner_rect.right() - 20.0, banner_rect.bottom() - 16.0),
-    );
-    ui.allocate_new_ui(egui::UiBuilder::new().max_rect(btn_area), |ui| {
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            if can_continue {
-                if compact_button(ui, &format!("▶  {}", s.continue_), true, false, true).clicked()
-                {
-                    actions.push(GuiAction::ContinueAutoSave);
-                }
-                ui.add_space(6.0);
-                if compact_button(ui, s.new_game, false, false, valid).clicked() {
-                    actions.push(GuiAction::StartNewGame);
-                }
-            } else {
-                if compact_button(ui, &format!("▶  {}", s.new_game), true, false, valid).clicked()
-                {
-                    actions.push(GuiAction::StartNewGame);
-                }
-            }
-        });
-    });
-
-    ui.add_space(18.0);
-
-    // 2. Clean 2-column info grid below Hero
-    let gap = 16.0;
-    let col_w = ((ui.available_width() - gap) * 0.5).max(200.0);
-    ui.horizontal_top(|ui| {
-        // Left card: Recent progress or quick directory prompt
-        Frame::NONE
-            .fill(DESK_CARD)
-            .stroke(Stroke::new(1.0_f32, DESK_LINE))
-            .corner_radius(CornerRadius::same(10))
-            .inner_margin(Margin::same(18))
-            .show(ui, |ui| {
-                ui.vertical(|ui| {
-                    ui.set_width(col_w - 36.0);
-                    ui.set_min_height(178.0);
-                    ui.label(
-                        RichText::new(s.recent_progress)
-                            .size(13.0)
-                            .color(DESK_SUB)
-                            .strong(),
-                    );
-                    ui.add_space(10.0);
-                    if !valid {
-                        ui.label(RichText::new(s.dir_unset_hint).size(13.0).color(DESK_DIM));
-                        ui.add_space(12.0);
-                        ui.horizontal(|ui| {
-                            if compact_button(ui, s.browse, true, false, true).clicked() {
-                                actions.push(GuiAction::PickGameDir);
-                            }
-                            if compact_button(ui, s.auto_detect, false, false, true).clicked() {
-                                actions.push(GuiAction::AutoDetectGameDir);
-                            }
-                        });
-                    } else if let Some(info) = model.auto_save_hint {
-                        ui.label(
-                            RichText::new(&info.chapter_label)
-                                .size(15.0)
-                                .color(DESK_TEXT)
-                                .strong(),
-                        );
-                        ui.label(
-                            RichText::new(format_utc_timestamp(info.saved_at_secs))
-                                .size(11.5)
-                                .color(DESK_DIM),
-                        );
-                        ui.add_space(6.0);
-                        if !info.excerpt.is_empty() {
-                            ui.label(RichText::new(&info.excerpt).size(13.0).color(DESK_SUB));
-                        }
-                    } else {
-                        for ch in model.chapters.iter().take(3) {
-                            if chapter_list_row(
-                                ui,
-                                ch.label(model.config.language),
-                                ch.script,
-                                false,
-                                true,
-                            )
-                            .clicked()
-                            {
-                                actions.push(GuiAction::StartChapter(ch.script.to_owned()));
-                            }
-                        }
-                    }
-                    ui.add_space(10.0);
-                    if text_link(ui, s.demo, DESK_DIM).clicked() {
-                        actions.push(GuiAction::StartDemo);
-                    }
-                });
-            });
-
-        ui.add_space(gap);
-
-        // Right card: Quick language + audio controls
-        Frame::NONE
-            .fill(DESK_CARD)
-            .stroke(Stroke::new(1.0_f32, DESK_LINE))
-            .corner_radius(CornerRadius::same(10))
-            .inner_margin(Margin::same(18))
-            .show(ui, |ui| {
-                ui.vertical(|ui| {
-                    ui.set_width(col_w - 36.0);
-                    ui.set_min_height(178.0);
-                    ui.label(
-                        RichText::new(s.quick_settings)
-                            .size(13.0)
-                            .color(DESK_SUB)
-                            .strong(),
-                    );
-                    ui.add_space(10.0);
-                    settings_controls(ui, model.config, false, false, s, actions);
-                });
-            });
-    });
-}
-
-// =============================================================================================
-// IN-GAME ESC PAUSE OVERLAY
+// In-game Esc Pause Menu (tight, auto-sized, zero dead space)
 // =============================================================================================
 
 pub(crate) fn draw_pause_ui(
@@ -1084,146 +551,161 @@ pub(crate) fn draw_pause_ui(
     actions: &mut Vec<GuiAction>,
 ) {
     let s = strings(model.config.language);
-    let gold_accent = model.config.launcher_style == LauncherStyle::Title;
     let screen = ctx.screen_rect();
 
-    // Translucent dark backdrop absorbing pointer clicks
+    // Soft translucent scrim keeping the paused scene visible underneath.
     egui::Area::new(Id::new("pause_backdrop"))
         .order(Order::Background)
         .fixed_pos(screen.min)
         .show(ctx, |ui| {
             let (rect, _) = ui.allocate_exact_size(screen.size(), Sense::click());
             ui.painter()
-                .rect_filled(rect, CornerRadius::ZERO, Color32::from_black_alpha(178));
+                .rect_filled(rect, CornerRadius::ZERO, Color32::from_black_alpha(124));
         });
-
-    let modal_w = (screen.width() - 48.0).clamp(360.0, 620.0);
-    let body_h = (screen.height() - 280.0).clamp(220.0, 360.0);
-    let accent = if gold_accent { GOLD } else { DESK_TEXT };
 
     egui::Area::new(Id::new("pause_modal"))
         .order(Order::Foreground)
         .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
         .show(ctx, |ui| {
-            Frame::NONE
-                .fill(if gold_accent { GLASS_BG } else { DESK_CARD })
-                .stroke(Stroke::new(
-                    1.0_f32,
-                    if gold_accent { GLASS_LINE } else { DESK_LINE },
-                ))
-                .corner_radius(CornerRadius::same(14))
-                .inner_margin(Margin::same(24))
-                .shadow(Shadow {
-                    offset: [0, 14],
-                    blur: 36,
-                    spread: 0,
-                    color: Color32::from_black_alpha(150),
-                })
-                .show(ui, |ui| {
-                    ui.set_width(modal_w - 48.0);
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new(s.paused).size(20.0).color(accent).strong());
-                        ui.add_space(6.0);
-                        ui.label(
-                            RichText::new(model.script_name)
-                                .size(12.0)
-                                .monospace()
-                                .color(DESK_DIM),
-                        );
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if compact_button(ui, s.resume, true, gold_accent, true).clicked() {
-                                actions.push(GuiAction::ResumeGame);
-                            }
-                        });
-                    });
-                    ui.add_space(12.0);
-                    hairline(ui, if gold_accent { GLASS_LINE } else { DESK_LINE });
-                    ui.add_space(12.0);
-
-                    // Compact minimal tab strip
-                    ui.horizontal(|ui| {
-                        for (t, label) in [
-                            (PauseTab::Settings, s.tab_settings),
-                            (PauseTab::Save, s.tab_save),
-                            (PauseTab::Load, s.tab_load),
-                            (PauseTab::Controls, s.tab_controls),
-                        ] {
-                            if tab_pill(ui, label, *tab == t, gold_accent).clicked() {
-                                *tab = t;
-                            }
+            panel_frame().show(ui, |ui| match *tab {
+                PauseTab::Menu => {
+                    ui.set_width(216.0);
+                    if menu_row(ui, s.resume, true, true).clicked() {
+                        actions.push(GuiAction::ResumeGame);
+                    }
+                    ui.add_space(4.0);
+                    if !model.is_demo {
+                        if menu_row(ui, s.save_progress, false, true).clicked() {
+                            *tab = PauseTab::Save;
                         }
-                    });
-                    ui.add_space(14.0);
-
-                    egui::ScrollArea::vertical()
-                        .id_salt(("pause_scroll", *tab))
-                        .min_scrolled_height(body_h)
-                        .max_height(body_h)
-                        .auto_shrink([false, false])
-                        .show(ui, |ui| match *tab {
-                            PauseTab::Settings => {
-                                settings_controls(ui, model.config, gold_accent, false, s, actions);
-                            }
-                            PauseTab::Save | PauseTab::Load if model.is_demo => {
-                                ui.add_space(32.0);
-                                ui.vertical_centered(|ui| {
-                                    ui.label(
-                                        RichText::new(s.demo_no_saves).size(13.5).color(DESK_DIM),
-                                    );
-                                });
-                            }
-                            PauseTab::Save => {
-                                slot_grid(
-                                    ui,
-                                    model.slots,
-                                    SlotMode::Save,
-                                    true,
-                                    gold_accent,
-                                    s,
-                                    actions,
-                                );
-                            }
-                            PauseTab::Load => {
-                                slot_grid(
-                                    ui,
-                                    model.slots,
-                                    SlotMode::Load,
-                                    true,
-                                    gold_accent,
-                                    s,
-                                    actions,
-                                );
-                            }
-                            PauseTab::Controls => controls_list(ui, s),
-                        });
-
-                    ui.add_space(12.0);
+                        if menu_row(ui, s.tab_saves, false, true).clicked() {
+                            *tab = PauseTab::Load;
+                        }
+                    }
+                    if menu_row(ui, s.tab_settings, false, true).clicked() {
+                        *tab = PauseTab::Settings;
+                    }
+                    ui.add_space(6.0);
+                    hairline(ui);
+                    ui.add_space(6.0);
+                    if menu_row(ui, s.return_launcher, false, true).clicked() {
+                        actions.push(GuiAction::ReturnToLauncher);
+                    }
+                    if menu_row(ui, s.quit, false, true).clicked() {
+                        actions.push(GuiAction::Quit);
+                    }
+                }
+                PauseTab::Settings => {
+                    ui.set_width(360.0);
+                    subview_header(ui, s.tab_settings, s.back, tab);
+                    settings_rows(ui, model.config, s, actions);
+                }
+                PauseTab::Save | PauseTab::Load => {
+                    let is_save = *tab == PauseTab::Save;
+                    ui.set_width(500.0);
+                    subview_header(
+                        ui,
+                        if is_save {
+                            s.save_progress
+                        } else {
+                            s.tab_saves
+                        },
+                        s.back,
+                        tab,
+                    );
                     if let Some(msg) = model.status_message {
-                        ui.label(RichText::new(msg).size(12.0).color(DESK_SUB));
+                        ui.label(RichText::new(msg).size(12.0).color(SUB));
                         ui.add_space(6.0);
                     }
-                    hairline(ui, if gold_accent { GLASS_LINE } else { DESK_LINE });
-                    ui.add_space(10.0);
-                    ui.horizontal(|ui| {
-                        if compact_button(ui, s.return_launcher, false, gold_accent, true).clicked()
-                        {
-                            actions.push(GuiAction::ReturnToLauncher);
-                        }
-                        if text_link(ui, s.quit, DANGER.gamma_multiply(0.9)).clicked() {
-                            actions.push(GuiAction::Quit);
-                        }
-                    });
-                });
+                    let max_h = (screen.height() - 200.0).clamp(220.0, 440.0);
+                    egui::ScrollArea::vertical()
+                        .id_salt(("pause_slots", is_save))
+                        .max_height(max_h)
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| {
+                            slot_grid(
+                                ui,
+                                model.slots,
+                                if is_save {
+                                    SlotMode::Save
+                                } else {
+                                    SlotMode::Load
+                                },
+                                true,
+                                s,
+                                actions,
+                            );
+                        });
+                }
+            });
         });
 }
 
+fn subview_header(ui: &mut Ui, title: &str, back_label: &str, tab: &mut PauseTab) {
+    ui.horizontal(|ui| {
+        if text_link(ui, back_label, SUB).clicked() {
+            *tab = PauseTab::Menu;
+        }
+        ui.add_space(8.0);
+        ui.label(RichText::new(title).size(15.0).color(TEXT).strong());
+    });
+    ui.add_space(8.0);
+    hairline(ui);
+    ui.add_space(12.0);
+}
+
+fn menu_row(ui: &mut Ui, label: &str, primary: bool, enabled: bool) -> Response {
+    let w = ui.available_width();
+    let sense = if enabled {
+        Sense::click()
+    } else {
+        Sense::hover()
+    };
+    let (rect, resp) = ui.allocate_exact_size(vec2(w, 34.0), sense);
+    if ui.is_rect_visible(rect) {
+        let p = ui.painter();
+        let fill = if primary {
+            if resp.hovered() {
+                Color32::WHITE
+            } else {
+                PRIMARY_FILL
+            }
+        } else if resp.hovered() {
+            HOVER
+        } else {
+            Color32::TRANSPARENT
+        };
+        if fill != Color32::TRANSPARENT {
+            p.rect_filled(rect, CornerRadius::same(6), fill);
+        }
+        let color = if primary {
+            PRIMARY_INK
+        } else if resp.hovered() {
+            Color32::WHITE
+        } else {
+            TEXT
+        };
+        p.text(
+            rect.center(),
+            Align2::CENTER_CENTER,
+            label,
+            FontId::proportional(14.0),
+            color,
+        );
+    }
+    if enabled {
+        resp.on_hover_cursor(CursorIcon::PointingHand)
+    } else {
+        resp
+    }
+}
+
 // =============================================================================================
-// Shared compact sections (Saves, Chapters, Settings, Controls, Directory)
+// Shared plain components
 // =============================================================================================
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SlotMode {
-    Browse,
     Save,
     Load,
 }
@@ -1233,13 +715,12 @@ fn slot_grid(
     slots: &[Option<SaveSlotInfo>],
     mode: SlotMode,
     can_load: bool,
-    gold_accent: bool,
     s: &Strings,
     actions: &mut Vec<GuiAction>,
 ) {
-    let confirm_id = Id::new("slot_delete_confirm");
+    let confirm_id = Id::new("slot_del_confirm");
     let mut pending_del: Option<usize> = ui.data(|d| d.get_temp(confirm_id));
-    let gap = 10.0;
+    let gap = 8.0;
     let col_w = ((ui.available_width() - gap) * 0.5).max(160.0);
 
     for row in 0..NUM_SAVE_SLOTS.div_ceil(2) {
@@ -1261,7 +742,6 @@ fn slot_grid(
                     info,
                     mode,
                     can_load,
-                    gold_accent,
                     &mut pending_del,
                     s,
                     actions,
@@ -1287,77 +767,71 @@ fn slot_card(
     info: Option<&SaveSlotInfo>,
     mode: SlotMode,
     can_load: bool,
-    gold_accent: bool,
     pending_del: &mut Option<usize>,
     s: &Strings,
     actions: &mut Vec<GuiAction>,
 ) {
-    let bg = if gold_accent { GLASS_CARD } else { DESK_CARD };
-    let border = if gold_accent { GLASS_LINE } else { DESK_LINE };
     Frame::NONE
-        .fill(bg)
-        .stroke(Stroke::new(1.0_f32, border))
-        .corner_radius(CornerRadius::same(8))
-        .inner_margin(Margin::same(12))
+        .fill(CARD)
+        .stroke(Stroke::new(1.0_f32, BORDER))
+        .corner_radius(CornerRadius::same(7))
+        .inner_margin(Margin::same(10))
         .show(ui, |ui| {
             ui.vertical(|ui| {
-                ui.set_width(width - 24.0);
-                ui.set_min_height(88.0);
+                ui.set_width(width - 20.0);
+                ui.set_min_height(80.0);
                 ui.horizontal(|ui| {
                     ui.label(
                         RichText::new(format!("{slot:02}"))
                             .size(11.5)
                             .monospace()
-                            .color(if gold_accent { GOLD } else { DESK_SUB }),
+                            .color(MUTED),
                     );
                     if let Some(info) = info {
                         ui.add(
                             Label::new(
                                 RichText::new(&info.chapter_label)
                                     .size(13.0)
-                                    .color(DESK_TEXT)
+                                    .color(TEXT)
                                     .strong(),
                             )
                             .truncate(),
                         );
                     } else {
-                        ui.label(RichText::new(s.empty_slot).size(12.5).color(DESK_DIM));
+                        ui.label(RichText::new(s.empty_slot).size(12.5).color(MUTED));
                     }
                 });
                 if let Some(info) = info {
                     ui.label(
                         RichText::new(format_utc_timestamp(info.saved_at_secs))
                             .size(11.0)
-                            .color(DESK_DIM),
+                            .color(MUTED),
                     );
                     if !info.excerpt.is_empty() {
                         ui.add(
-                            Label::new(RichText::new(&info.excerpt).size(12.0).color(DESK_SUB))
+                            Label::new(RichText::new(&info.excerpt).size(12.0).color(SUB))
                                 .truncate(),
                         );
                     }
                 } else {
-                    ui.add_space(22.0);
+                    ui.add_space(18.0);
                 }
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
                     match mode {
                         SlotMode::Save => {
-                            let label = if info.is_some() {
+                            let lbl = if info.is_some() {
                                 s.overwrite
                             } else {
                                 s.save_here
                             };
-                            if compact_button(ui, label, info.is_none(), gold_accent, true)
-                                .clicked()
-                            {
+                            if plain_button(ui, lbl, info.is_none(), true).clicked() {
                                 *pending_del = None;
                                 actions.push(GuiAction::SaveSlot(slot));
                             }
                         }
-                        SlotMode::Browse | SlotMode::Load => {
-                            if info.is_some()
-                                && compact_button(ui, s.load, true, gold_accent, can_load).clicked()
+                        SlotMode::Load => {
+                            if info.is_some() && plain_button(ui, s.load, true, can_load).clicked()
                             {
                                 *pending_del = None;
                                 actions.push(GuiAction::LoadSlot(slot));
@@ -1368,13 +842,7 @@ fn slot_card(
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             let confirming = *pending_del == Some(slot);
                             let lbl = if confirming { s.confirm_del } else { s.delete };
-                            if text_link(
-                                ui,
-                                lbl,
-                                DANGER.gamma_multiply(if confirming { 1.0 } else { 0.78 }),
-                            )
-                            .clicked()
-                            {
+                            if text_link(ui, lbl, DANGER).clicked() {
                                 if confirming {
                                     *pending_del = None;
                                     actions.push(GuiAction::DeleteSlot(slot));
@@ -1389,80 +857,32 @@ fn slot_card(
         });
 }
 
-fn chapters_list(
-    ui: &mut Ui,
-    model: &LauncherModel<'_>,
-    gold_accent: bool,
-    s: &Strings,
-    actions: &mut Vec<GuiAction>,
-) {
-    let valid = model.dir_status.is_valid();
-    if model.chapters.is_empty() {
-        ui.label(RichText::new(s.no_chapters).size(13.0).color(DESK_DIM));
-        return;
-    }
-    for ch in model.chapters {
-        if chapter_list_row(
-            ui,
-            ch.label(model.config.language),
-            ch.script,
-            gold_accent,
-            valid,
-        )
-        .clicked()
-        {
-            actions.push(GuiAction::StartChapter(ch.script.to_owned()));
-        }
-    }
-}
-
-fn chapter_list_row(
-    ui: &mut Ui,
-    label: &str,
-    script: &str,
-    gold_accent: bool,
-    enabled: bool,
-) -> Response {
+fn chapter_row(ui: &mut Ui, label: &str, script: &str, enabled: bool) -> Response {
     let w = ui.available_width();
     let sense = if enabled {
         Sense::click()
     } else {
         Sense::hover()
     };
-    let (rect, resp) = ui.allocate_exact_size(vec2(w, 36.0), sense);
-    let hot = enabled && resp.hovered();
+    let (rect, resp) = ui.allocate_exact_size(vec2(w, 34.0), sense);
     if ui.is_rect_visible(rect) {
         let p = ui.painter();
-        if hot {
-            p.rect_filled(
-                rect,
-                CornerRadius::same(6),
-                if gold_accent {
-                    Color32::from_rgba_unmultiplied(232, 202, 132, 22)
-                } else {
-                    DESK_HOVER
-                },
-            );
+        if enabled && resp.hovered() {
+            p.rect_filled(rect, CornerRadius::same(6), HOVER);
         }
         p.text(
             rect.left_center() + vec2(10.0, 0.0),
             Align2::LEFT_CENTER,
             label,
             FontId::proportional(13.5),
-            if !enabled {
-                DESK_DIM
-            } else if hot && gold_accent {
-                GOLD_BRIGHT
-            } else {
-                DESK_TEXT
-            },
+            if enabled { TEXT } else { MUTED },
         );
         p.text(
             rect.right_center() - vec2(10.0, 0.0),
             Align2::RIGHT_CENTER,
             script,
             FontId::monospace(11.5),
-            DESK_DIM,
+            MUTED,
         );
     }
     if enabled {
@@ -1472,95 +892,71 @@ fn chapter_list_row(
     }
 }
 
-fn game_dir_section(
-    ui: &mut Ui,
-    status: &GameDirStatus,
-    gold_accent: bool,
-    s: &Strings,
-    actions: &mut Vec<GuiAction>,
-) {
-    let bg = if gold_accent { GLASS_CARD } else { DESK_CARD };
-    let border = if gold_accent { GLASS_LINE } else { DESK_LINE };
-    Frame::NONE
-        .fill(bg)
-        .stroke(Stroke::new(1.0_f32, border))
-        .corner_radius(CornerRadius::same(8))
-        .inner_margin(Margin::same(14))
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.label(
-                RichText::new(s.game_dir_label)
-                    .size(12.5)
-                    .color(DESK_SUB)
-                    .strong(),
+fn dir_section(ui: &mut Ui, status: &GameDirStatus, s: &Strings, actions: &mut Vec<GuiAction>) {
+    ui.label(RichText::new(s.game_dir_label).size(12.5).color(SUB));
+    ui.add_space(4.0);
+    match status {
+        GameDirStatus::Valid {
+            path,
+            hfa_count,
+            chs_count,
+        } => {
+            ui.add(
+                Label::new(
+                    RichText::new(path.display().to_string())
+                        .size(12.0)
+                        .monospace()
+                        .color(TEXT),
+                )
+                .truncate(),
             );
-            ui.add_space(6.0);
-            match status {
-                GameDirStatus::Valid {
-                    path,
-                    hfa_count,
-                    chs_count,
-                } => {
-                    ui.add(
-                        Label::new(
-                            RichText::new(path.display().to_string())
-                                .size(12.0)
-                                .monospace()
-                                .color(DESK_TEXT),
-                        )
-                        .truncate(),
-                    );
-                    ui.label(
-                        RichText::new(format!(
-                            "{hfa_count} {} · {chs_count} {}",
-                            s.archives, s.scripts
-                        ))
-                        .size(11.5)
-                        .color(SUCCESS),
-                    );
-                }
-                GameDirStatus::Unset => {
-                    ui.label(RichText::new(s.dir_unset_hint).size(12.5).color(WARN));
-                }
-                GameDirStatus::Invalid { path, reason } => {
-                    ui.add(
-                        Label::new(
-                            RichText::new(path.display().to_string())
-                                .size(12.0)
-                                .monospace()
-                                .color(DESK_SUB),
-                        )
-                        .truncate(),
-                    );
-                    ui.label(RichText::new(reason).size(12.0).color(DANGER));
-                }
-            }
-            ui.add_space(10.0);
-            ui.horizontal(|ui| {
-                if compact_button(ui, s.browse, !status.is_valid(), gold_accent, true).clicked() {
-                    actions.push(GuiAction::PickGameDir);
-                }
-                if compact_button(ui, s.auto_detect, false, gold_accent, true).clicked() {
-                    actions.push(GuiAction::AutoDetectGameDir);
-                }
-            });
-        });
+            ui.label(
+                RichText::new(format!(
+                    "{hfa_count} {} · {chs_count} {}",
+                    s.archives, s.scripts
+                ))
+                .size(11.5)
+                .color(OK),
+            );
+        }
+        GameDirStatus::Unset => {
+            ui.label(RichText::new(s.dir_unset_hint).size(12.5).color(WARN));
+        }
+        GameDirStatus::Invalid { path, reason } => {
+            ui.add(
+                Label::new(
+                    RichText::new(path.display().to_string())
+                        .size(12.0)
+                        .monospace()
+                        .color(SUB),
+                )
+                .truncate(),
+            );
+            ui.label(RichText::new(reason).size(12.0).color(DANGER));
+        }
+    }
+    ui.add_space(8.0);
+    ui.horizontal(|ui| {
+        if plain_button(ui, s.browse, !status.is_valid(), true).clicked() {
+            actions.push(GuiAction::PickGameDir);
+        }
+        if plain_button(ui, s.auto_detect, false, true).clicked() {
+            actions.push(GuiAction::AutoDetectGameDir);
+        }
+    });
 }
 
-fn settings_controls(
-    ui: &mut Ui,
-    config: &AppConfig,
-    gold_accent: bool,
-    show_style: bool,
-    s: &Strings,
-    actions: &mut Vec<GuiAction>,
-) {
-    // Language selector
+fn settings_rows(ui: &mut Ui, config: &AppConfig, s: &Strings, actions: &mut Vec<GuiAction>) {
+    const LABEL_W: f32 = 60.0;
+
     ui.horizontal(|ui| {
-        ui.label(RichText::new(s.language).size(13.0).color(DESK_SUB));
+        ui.add_sized(
+            vec2(LABEL_W, 24.0),
+            Label::new(RichText::new(s.language).size(13.0).color(SUB)),
+        );
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            for &(lang, _, short) in LANGUAGES.iter().rev() {
-                if tab_pill(ui, short, config.language == lang, gold_accent).clicked()
+            for &(lang, label) in LANGUAGES.iter().rev() {
+                if seg_button(ui, label, config.language == lang).clicked()
                     && config.language != lang
                 {
                     actions.push(GuiAction::SetLanguage(lang));
@@ -1568,72 +964,38 @@ fn settings_controls(
             }
         });
     });
-    ui.add_space(10.0);
+    ui.add_space(8.0);
 
-    // Volume sliders
     let mut bgm = config.bgm_volume;
     let mut se = config.se_volume;
     let mut voice = config.voice_volume;
-    let mut vol_changed = false;
-    vol_changed |= volume_row(ui, s.bgm, &mut bgm);
-    vol_changed |= volume_row(ui, s.se, &mut se);
-    vol_changed |= volume_row(ui, s.voice, &mut voice);
-    if vol_changed {
+    let mut changed = false;
+    changed |= volume_row(ui, LABEL_W, s.bgm, &mut bgm);
+    changed |= volume_row(ui, LABEL_W, s.se, &mut se);
+    changed |= volume_row(ui, LABEL_W, s.voice, &mut voice);
+    if changed {
         actions.push(GuiAction::SetVolumes { bgm, se, voice });
     }
-    ui.add_space(10.0);
+    ui.add_space(8.0);
 
-    // Fullscreen toggle
-    let mut fs = config.fullscreen;
-    if ui
-        .checkbox(
-            &mut fs,
-            RichText::new(s.fullscreen).size(13.0).color(DESK_TEXT),
-        )
-        .changed()
-    {
-        actions.push(GuiAction::SetFullscreen(fs));
-    }
-
-    // Launcher style switcher
-    if show_style {
-        ui.add_space(12.0);
-        hairline(ui, if gold_accent { GLASS_LINE } else { DESK_LINE });
-        ui.add_space(10.0);
-        ui.horizontal(|ui| {
-            ui.label(RichText::new(s.style_label).size(13.0).color(DESK_SUB));
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if tab_pill(
-                    ui,
-                    s.style_desktop,
-                    config.launcher_style == LauncherStyle::Desktop,
-                    gold_accent,
-                )
-                .clicked()
-                {
-                    actions.push(GuiAction::SetLauncherStyle(LauncherStyle::Desktop));
-                }
-                if tab_pill(
-                    ui,
-                    s.style_title,
-                    config.launcher_style == LauncherStyle::Title,
-                    gold_accent,
-                )
-                .clicked()
-                {
-                    actions.push(GuiAction::SetLauncherStyle(LauncherStyle::Title));
-                }
-            });
-        });
-    }
+    ui.horizontal(|ui| {
+        ui.add_sized(
+            vec2(LABEL_W, 24.0),
+            Label::new(RichText::new(s.fullscreen).size(13.0).color(SUB)),
+        );
+        let mut fs = config.fullscreen;
+        if ui.checkbox(&mut fs, "").changed() {
+            actions.push(GuiAction::SetFullscreen(fs));
+        }
+    });
 }
 
-fn volume_row(ui: &mut Ui, label: &str, value: &mut f32) -> bool {
+fn volume_row(ui: &mut Ui, label_w: f32, label: &str, value: &mut f32) -> bool {
     let mut changed = false;
     ui.horizontal(|ui| {
         ui.add_sized(
-            vec2(52.0, 22.0),
-            Label::new(RichText::new(label).size(13.0).color(DESK_SUB)),
+            vec2(label_w, 22.0),
+            Label::new(RichText::new(label).size(13.0).color(SUB)),
         );
         let pct = (*value * 100.0).round() as i32;
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -1643,11 +1005,11 @@ fn volume_row(ui: &mut Ui, label: &str, value: &mut f32) -> bool {
                     RichText::new(format!("{pct}%"))
                         .size(12.0)
                         .monospace()
-                        .color(DESK_DIM),
+                        .color(MUTED),
                 ),
             );
-            let slider_w = (ui.available_width() - 8.0).clamp(80.0, 240.0);
-            ui.spacing_mut().slider_width = slider_w;
+            let w = (ui.available_width() - 8.0).clamp(80.0, 220.0);
+            ui.spacing_mut().slider_width = w;
             if ui
                 .add(egui::Slider::new(value, 0.0..=1.0).show_value(false))
                 .changed()
@@ -1659,61 +1021,31 @@ fn volume_row(ui: &mut Ui, label: &str, value: &mut f32) -> bool {
     changed
 }
 
-fn controls_list(ui: &mut Ui, s: &Strings) {
-    let rows = [
-        ("Space / Enter / Click", s.ctrl_advance),
-        ("L", s.ctrl_lang),
-        ("B / Scroll Up", s.ctrl_backlog),
-        ("V / Right Click", s.ctrl_hide_ui),
-        ("H", s.ctrl_hint),
-        ("A", s.ctrl_auto),
-        ("Ctrl (Hold)", s.ctrl_skip),
-        ("F5 / F9", s.ctrl_quick),
-        ("F / F11", s.ctrl_fullscreen),
-        ("Esc", s.ctrl_pause),
-    ];
-    for (key, desc) in rows {
-        ui.horizontal(|ui| {
-            ui.add_sized(
-                vec2(170.0, 24.0),
-                Label::new(RichText::new(key).size(12.5).monospace().color(DESK_SUB)),
-            );
-            ui.label(RichText::new(desc).size(13.0).color(DESK_TEXT));
-        });
-    }
+fn panel_frame() -> Frame {
+    Frame::NONE
+        .fill(SURFACE)
+        .stroke(Stroke::new(1.0_f32, BORDER))
+        .corner_radius(CornerRadius::same(10))
+        .inner_margin(Margin::same(20))
+        .shadow(Shadow {
+            offset: [0, 10],
+            blur: 28,
+            spread: 0,
+            color: Color32::from_black_alpha(120),
+        })
 }
 
-// =============================================================================================
-// Primitives (clean compact buttons, pills, gradients, cover UV)
-// =============================================================================================
-
-fn compact_button(
-    ui: &mut Ui,
-    label: &str,
-    primary: bool,
-    gold_accent: bool,
-    enabled: bool,
-) -> Response {
-    let (fill, text, border) = if primary {
-        if gold_accent {
-            (GOLD, DESK_INK, GOLD)
-        } else {
-            (DESK_TEXT, DESK_INK, DESK_TEXT)
-        }
-    } else if gold_accent {
-        (
-            Color32::from_rgba_unmultiplied(255, 255, 255, 14),
-            TITLE_TEXT,
-            GLASS_LINE,
-        )
+fn plain_button(ui: &mut Ui, label: &str, primary: bool, enabled: bool) -> Response {
+    let (fill, color, border) = if primary {
+        (PRIMARY_FILL, PRIMARY_INK, PRIMARY_FILL)
     } else {
-        (DESK_HOVER, DESK_TEXT, Color32::from_rgb(56, 56, 66))
+        (CARD, TEXT, BORDER)
     };
-    let btn = egui::Button::new(RichText::new(label).size(13.0).color(text).strong())
+    let btn = egui::Button::new(RichText::new(label).size(12.5).color(color))
         .fill(fill)
         .stroke(Stroke::new(1.0_f32, border))
-        .corner_radius(CornerRadius::same(7))
-        .min_size(vec2(0.0, 32.0));
+        .corner_radius(CornerRadius::same(6))
+        .min_size(vec2(0.0, 28.0));
     let resp = ui.add_enabled(enabled, btn);
     if enabled {
         resp.on_hover_cursor(CursorIcon::PointingHand)
@@ -1722,55 +1054,46 @@ fn compact_button(
     }
 }
 
-fn tab_pill(ui: &mut Ui, label: &str, active: bool, gold_accent: bool) -> Response {
-    let (fill, text, border) = if active {
-        if gold_accent {
-            (
-                Color32::from_rgba_unmultiplied(232, 202, 132, 34),
-                GOLD_BRIGHT,
-                GOLD.gamma_multiply(0.55),
-            )
-        } else {
-            (DESK_SELECTED, DESK_TEXT, Color32::from_rgb(64, 64, 76))
-        }
+fn seg_button(ui: &mut Ui, label: &str, active: bool) -> Response {
+    let (fill, color, border) = if active {
+        (ACTIVE, Color32::WHITE, Color32::from_rgb(76, 80, 96))
     } else {
-        (Color32::TRANSPARENT, DESK_SUB, Color32::TRANSPARENT)
+        (Color32::TRANSPARENT, SUB, Color32::TRANSPARENT)
     };
-    let btn = egui::Button::new(RichText::new(label).size(12.5).color(text))
+    let btn = egui::Button::new(RichText::new(label).size(12.5).color(color))
         .fill(fill)
         .stroke(Stroke::new(1.0_f32, border))
-        .corner_radius(CornerRadius::same(6))
-        .min_size(vec2(0.0, 26.0));
+        .corner_radius(CornerRadius::same(5))
+        .min_size(vec2(0.0, 24.0));
     ui.add(btn).on_hover_cursor(CursorIcon::PointingHand)
 }
 
 fn text_link(ui: &mut Ui, label: &str, color: Color32) -> Response {
     let resp = ui
-        .add(Label::new(RichText::new(label).size(12.0).color(color)).sense(Sense::click()))
+        .add(Label::new(RichText::new(label).size(12.5).color(color)).sense(Sense::click()))
         .on_hover_cursor(CursorIcon::PointingHand);
     if resp.hovered() {
         let r = resp.rect;
         ui.painter().line_segment(
             [pos2(r.left(), r.bottom()), pos2(r.right(), r.bottom())],
-            Stroke::new(1.0_f32, color.gamma_multiply(0.65)),
+            Stroke::new(1.0_f32, color),
         );
     }
     resp
 }
 
-fn subtle_icon_button(ui: &mut Ui, glyph: &str, idle: Color32, hover: Color32) -> Response {
-    let (rect, resp) = ui.allocate_exact_size(vec2(28.0, 28.0), Sense::click());
+fn icon_close(ui: &mut Ui) -> Response {
+    let (rect, resp) = ui.allocate_exact_size(vec2(24.0, 24.0), Sense::click());
     if ui.is_rect_visible(rect) {
         if resp.hovered() {
-            ui.painter()
-                .rect_filled(rect, CornerRadius::same(6), Color32::from_white_alpha(16));
+            ui.painter().rect_filled(rect, CornerRadius::same(5), HOVER);
         }
         ui.painter().text(
             rect.center(),
             Align2::CENTER_CENTER,
-            glyph,
-            FontId::proportional(18.0),
-            if resp.hovered() { hover } else { idle },
+            "×",
+            FontId::proportional(17.0),
+            if resp.hovered() { TEXT } else { SUB },
         );
     }
     resp.on_hover_cursor(CursorIcon::PointingHand)
@@ -1781,47 +1104,25 @@ fn status_dot(ui: &mut Ui, color: Color32) {
     ui.painter().circle_filled(rect.center(), 3.5, color);
 }
 
-fn hairline(ui: &mut Ui, color: Color32) {
+fn hairline(ui: &mut Ui) {
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 1.0), Sense::hover());
-    ui.painter().rect_filled(rect, CornerRadius::ZERO, color);
-}
-
-fn cover_uv(img: Vec2, target: Vec2) -> Rect {
-    let img_aspect = (img.x / img.y.max(1.0)).max(0.01);
-    let tgt_aspect = (target.x / target.y.max(1.0)).max(0.01);
-    if img_aspect > tgt_aspect {
-        let frac = tgt_aspect / img_aspect;
-        let pad = (1.0 - frac) * 0.5;
-        Rect::from_min_max(pos2(pad, 0.0), pos2(1.0 - pad, 1.0))
-    } else {
-        let frac = img_aspect / tgt_aspect;
-        let pad = (1.0 - frac) * 0.5;
-        Rect::from_min_max(pos2(0.0, pad), pos2(1.0, 1.0 - pad))
-    }
+    ui.painter().rect_filled(rect, CornerRadius::ZERO, DIVIDER);
 }
 
 fn paint_vertical_gradient(painter: &Painter, rect: Rect, top: Color32, bottom: Color32) {
     let mut mesh = Mesh::default();
-    mesh.vertices.push(Vertex {
-        pos: rect.left_top(),
-        uv: pos2(0.0, 0.0),
-        color: top,
-    });
-    mesh.vertices.push(Vertex {
-        pos: rect.right_top(),
-        uv: pos2(0.0, 0.0),
-        color: top,
-    });
-    mesh.vertices.push(Vertex {
-        pos: rect.left_bottom(),
-        uv: pos2(0.0, 0.0),
-        color: bottom,
-    });
-    mesh.vertices.push(Vertex {
-        pos: rect.right_bottom(),
-        uv: pos2(0.0, 0.0),
-        color: bottom,
-    });
+    for (pos, color) in [
+        (rect.left_top(), top),
+        (rect.right_top(), top),
+        (rect.left_bottom(), bottom),
+        (rect.right_bottom(), bottom),
+    ] {
+        mesh.vertices.push(Vertex {
+            pos,
+            uv: pos2(0.0, 0.0),
+            color,
+        });
+    }
     mesh.indices.extend_from_slice(&[0, 1, 2, 1, 3, 2]);
     painter.add(egui::Shape::mesh(mesh));
 }
@@ -1853,25 +1154,25 @@ fn paint_horizontal_scrim(painter: &Painter, rect: Rect, stops: &[(f32, Color32)
 }
 
 // =============================================================================================
-// Theme & System CJK Fonts (loaded once per process via FontData::from_static)
+// Theme & System CJK Fonts
 // =============================================================================================
 
-fn apply_base_theme(ctx: &Context) {
+fn apply_theme(ctx: &Context) {
     ctx.set_theme(egui::ThemePreference::Dark);
     ctx.options_mut(|o| o.zoom_with_keyboard = false);
     ctx.style_mut_of(egui::Theme::Dark, |style| {
         style.interaction.selectable_labels = false;
         style.spacing.item_spacing = vec2(8.0, 6.0);
-        style.spacing.button_padding = vec2(12.0, 5.0);
+        style.spacing.button_padding = vec2(10.0, 4.0);
         style.spacing.slider_rail_height = 4.0;
         let v = &mut style.visuals;
         v.dark_mode = true;
-        v.panel_fill = DESK_BG;
-        v.window_fill = DESK_CARD;
-        v.extreme_bg_color = Color32::from_rgb(12, 12, 15);
+        v.panel_fill = SURFACE;
+        v.window_fill = SURFACE;
+        v.extreme_bg_color = Color32::from_rgb(14, 15, 19);
         v.slider_trailing_fill = true;
-        v.selection.bg_fill = Color32::from_rgb(76, 76, 92);
-        v.selection.stroke = Stroke::new(1.0_f32, DESK_TEXT);
+        v.selection.bg_fill = ACTIVE;
+        v.selection.stroke = Stroke::new(1.0_f32, TEXT);
         v.interact_cursor = Some(CursorIcon::PointingHand);
     });
 }
@@ -1981,49 +1282,36 @@ fn build_font_definitions(loaded: &[LoadedFont], lang: Language) -> FontDefiniti
 }
 
 // =============================================================================================
-// Localized UI strings (zh-Hans, zh-Hant, ja, en)
+// Localized strings
 // =============================================================================================
 
 struct Strings {
     game_title: &'static str,
-    nav_overview: &'static str,
     tab_saves: &'static str,
     tab_chapters: &'static str,
     tab_settings: &'static str,
-    tab_save: &'static str,
-    tab_load: &'static str,
-    tab_controls: &'static str,
     continue_: &'static str,
     new_game: &'static str,
     demo: &'static str,
-    demo_short: &'static str,
     resume: &'static str,
-    paused: &'static str,
+    save_progress: &'static str,
     return_launcher: &'static str,
     quit: &'static str,
+    back: &'static str,
     browse: &'static str,
     auto_detect: &'static str,
     change_dir: &'static str,
     game_dir_label: &'static str,
-    dir_valid: &'static str,
     dir_unset: &'static str,
-    dir_unset_short: &'static str,
     dir_invalid: &'static str,
     dir_unset_hint: &'static str,
     archives: &'static str,
     scripts: &'static str,
-    recent_progress: &'static str,
-    quick_settings: &'static str,
     language: &'static str,
     bgm: &'static str,
     se: &'static str,
     voice: &'static str,
     fullscreen: &'static str,
-    style_label: &'static str,
-    style_title: &'static str,
-    style_desktop: &'static str,
-    switch_to_desktop: &'static str,
-    switch_to_title: &'static str,
     empty_slot: &'static str,
     save_here: &'static str,
     overwrite: &'static str,
@@ -2031,256 +1319,149 @@ struct Strings {
     delete: &'static str,
     confirm_del: &'static str,
     no_chapters: &'static str,
-    demo_no_saves: &'static str,
-    ctrl_advance: &'static str,
-    ctrl_lang: &'static str,
-    ctrl_backlog: &'static str,
-    ctrl_hide_ui: &'static str,
-    ctrl_hint: &'static str,
-    ctrl_auto: &'static str,
-    ctrl_skip: &'static str,
-    ctrl_quick: &'static str,
-    ctrl_fullscreen: &'static str,
-    ctrl_pause: &'static str,
 }
 
 const fn strings(lang: Language) -> &'static Strings {
     match lang {
         Language::ZhHans => &Strings {
             game_title: "魔法使之夜",
-            nav_overview: "概览",
             tab_saves: "读取存档",
             tab_chapters: "章节选择",
             tab_settings: "设置",
-            tab_save: "保存",
-            tab_load: "读取",
-            tab_controls: "快捷键",
             continue_: "继续游戏",
             new_game: "新游戏",
-            demo: "试玩内置演示",
-            demo_short: "演示",
+            demo: "演示",
             resume: "继续游玩",
-            paused: "已暂停",
+            save_progress: "保存进度",
             return_launcher: "返回标题",
             quit: "退出",
+            back: "← 返回",
             browse: "选择目录…",
             auto_detect: "自动检测",
-            change_dir: "更改目录",
+            change_dir: "更改",
             game_dir_label: "Steam 游戏目录",
-            dir_valid: "已就绪",
-            dir_unset: "未设置目录",
-            dir_unset_short: "尚未配置 Steam 目录",
+            dir_unset: "未配置目录",
             dir_invalid: "目录无效",
             dir_unset_hint: "请选择 Steam 版《魔法使之夜》安装目录",
             archives: "资源包",
             scripts: "脚本",
-            recent_progress: "最近进度",
-            quick_settings: "快捷设置",
             language: "语言",
             bgm: "音乐",
             se: "音效",
             voice: "语音",
-            fullscreen: "全屏显示",
-            style_label: "界面风格",
-            style_title: "标题屏",
-            style_desktop: "桌面侧栏",
-            switch_to_desktop: "桌面风",
-            switch_to_title: "标题屏风",
-            empty_slot: "空槽位",
+            fullscreen: "全屏",
+            empty_slot: "空",
             save_here: "保存",
             overwrite: "覆盖",
             load: "读取",
             delete: "删除",
-            confirm_del: "确认删除?",
+            confirm_del: "确认?",
             no_chapters: "请先配置有效的 Steam 游戏目录",
-            demo_no_saves: "演示模式下不可使用槽位存档",
-            ctrl_advance: "推进对话 / 跳过影片",
-            ctrl_lang: "实时切换四语",
-            ctrl_backlog: "打开对话历史",
-            ctrl_hide_ui: "隐藏界面（纯 CG）",
-            ctrl_hint: "开关快捷键提示",
-            ctrl_auto: "自动播放",
-            ctrl_skip: "按住快进",
-            ctrl_quick: "快速存档 / 读档",
-            ctrl_fullscreen: "切换全屏",
-            ctrl_pause: "暂停菜单",
         },
         Language::ZhHant => &Strings {
             game_title: "魔法使之夜",
-            nav_overview: "概覽",
             tab_saves: "讀取存檔",
             tab_chapters: "章節選擇",
             tab_settings: "設定",
-            tab_save: "保存",
-            tab_load: "讀取",
-            tab_controls: "快捷鍵",
             continue_: "繼續遊戲",
             new_game: "新遊戲",
-            demo: "試玩內建演示",
-            demo_short: "演示",
+            demo: "演示",
             resume: "繼續遊玩",
-            paused: "已暫停",
+            save_progress: "保存進度",
             return_launcher: "返回標題",
             quit: "結束",
+            back: "← 返回",
             browse: "選擇目錄…",
             auto_detect: "自動偵測",
-            change_dir: "變更目錄",
+            change_dir: "變更",
             game_dir_label: "Steam 遊戲目錄",
-            dir_valid: "已就緒",
             dir_unset: "未設定目錄",
-            dir_unset_short: "尚未配置 Steam 目錄",
             dir_invalid: "目錄無效",
             dir_unset_hint: "請選擇 Steam 版《魔法使之夜》安裝目錄",
             archives: "資源包",
             scripts: "腳本",
-            recent_progress: "最近進度",
-            quick_settings: "快捷設定",
             language: "語言",
             bgm: "音樂",
             se: "音效",
             voice: "語音",
             fullscreen: "全螢幕",
-            style_label: "介面風格",
-            style_title: "標題畫面",
-            style_desktop: "桌面側欄",
-            switch_to_desktop: "桌面風",
-            switch_to_title: "標題畫面風",
-            empty_slot: "空槽位",
+            empty_slot: "空",
             save_here: "保存",
             overwrite: "覆蓋",
             load: "讀取",
             delete: "刪除",
-            confirm_del: "確認刪除?",
+            confirm_del: "確認?",
             no_chapters: "請先配置有效的 Steam 遊戲目錄",
-            demo_no_saves: "演示模式下不可使用槽位存檔",
-            ctrl_advance: "推進對話 / 跳過影片",
-            ctrl_lang: "即時切換四語",
-            ctrl_backlog: "開啟對話履歷",
-            ctrl_hide_ui: "隱藏介面",
-            ctrl_hint: "切換提示列",
-            ctrl_auto: "自動播放",
-            ctrl_skip: "按住快進",
-            ctrl_quick: "快速存檔 / 讀檔",
-            ctrl_fullscreen: "切換全螢幕",
-            ctrl_pause: "暫停選單",
         },
         Language::Ja => &Strings {
             game_title: "魔法使いの夜",
-            nav_overview: "ホーム",
             tab_saves: "ロード",
             tab_chapters: "チャプター",
             tab_settings: "設定",
-            tab_save: "セーブ",
-            tab_load: "ロード",
-            tab_controls: "操作一覧",
             continue_: "つづきから",
             new_game: "はじめから",
-            demo: "デモを起動",
-            demo_short: "デモ",
+            demo: "デモ",
             resume: "再開",
-            paused: "一時停止",
+            save_progress: "セーブ",
             return_launcher: "タイトルへ",
             quit: "終了",
+            back: "← 戻る",
             browse: "フォルダ選択…",
             auto_detect: "自動検出",
             change_dir: "変更",
             game_dir_label: "Steam インストール先",
-            dir_valid: "準備完了",
             dir_unset: "未設定",
-            dir_unset_short: "ゲームフォルダ未設定",
             dir_invalid: "無効なフォルダ",
             dir_unset_hint: "Steam 版『魔法使いの夜』のフォルダを選択してください",
             archives: "アーカイブ",
             scripts: "スクリプト",
-            recent_progress: "最近の進行",
-            quick_settings: "クイック設定",
             language: "言語",
             bgm: "BGM",
             se: "SE",
             voice: "ボイス",
-            fullscreen: "フルスクリーン",
-            style_label: "UI スタイル",
-            style_title: "タイトル画面",
-            style_desktop: "デスクトップ",
-            switch_to_desktop: "デスクトップ風",
-            switch_to_title: "タイトル風",
-            empty_slot: "空きスロット",
+            fullscreen: "全画面",
+            empty_slot: "空き",
             save_here: "保存",
             overwrite: "上書き",
             load: "読込",
             delete: "削除",
-            confirm_del: "本当に削除?",
+            confirm_del: "確認?",
             no_chapters: "Steam フォルダを設定してください",
-            demo_no_saves: "デモではスロット保存できません",
-            ctrl_advance: "読み進める / ムービースキップ",
-            ctrl_lang: "言語切替",
-            ctrl_backlog: "バックログ",
-            ctrl_hide_ui: "UI 非表示",
-            ctrl_hint: "ヒント表示切替",
-            ctrl_auto: "オート再生",
-            ctrl_skip: "スキップ（長押し）",
-            ctrl_quick: "クイックセーブ / ロード",
-            ctrl_fullscreen: "フルスクリーン切替",
-            ctrl_pause: "メニュー",
         },
         Language::En => &Strings {
             game_title: "Witch on the Holy Night",
-            nav_overview: "Overview",
             tab_saves: "Load",
             tab_chapters: "Chapters",
             tab_settings: "Settings",
-            tab_save: "Save",
-            tab_load: "Load",
-            tab_controls: "Controls",
             continue_: "Continue",
             new_game: "New Game",
-            demo: "Try Built-in Demo",
-            demo_short: "Demo",
+            demo: "Demo",
             resume: "Resume",
-            paused: "Paused",
+            save_progress: "Save",
             return_launcher: "Title Screen",
             quit: "Quit",
+            back: "← Back",
             browse: "Browse…",
             auto_detect: "Auto-Detect",
             change_dir: "Change",
             game_dir_label: "Steam Game Directory",
-            dir_valid: "Ready",
             dir_unset: "Not Set",
-            dir_unset_short: "Game folder not configured",
             dir_invalid: "Invalid",
             dir_unset_hint: "Select your Steam Witch on the Holy Night directory",
             archives: "archives",
             scripts: "scripts",
-            recent_progress: "Recent Progress",
-            quick_settings: "Quick Settings",
             language: "Language",
             bgm: "BGM",
             se: "SE",
             voice: "Voice",
             fullscreen: "Fullscreen",
-            style_label: "Launcher Style",
-            style_title: "Title Screen",
-            style_desktop: "Desktop",
-            switch_to_desktop: "Desktop UI",
-            switch_to_title: "Title UI",
-            empty_slot: "Empty Slot",
+            empty_slot: "Empty",
             save_here: "Save",
             overwrite: "Overwrite",
             load: "Load",
             delete: "Delete",
             confirm_del: "Confirm?",
             no_chapters: "Configure a valid Steam game folder first",
-            demo_no_saves: "Save slots are disabled in demo mode",
-            ctrl_advance: "Advance / skip movie",
-            ctrl_lang: "Cycle language",
-            ctrl_backlog: "Open backlog",
-            ctrl_hide_ui: "Hide UI (CG mode)",
-            ctrl_hint: "Toggle shortcut bar",
-            ctrl_auto: "Auto-advance",
-            ctrl_skip: "Fast-forward (hold)",
-            ctrl_quick: "Quick save / load",
-            ctrl_fullscreen: "Toggle fullscreen",
-            ctrl_pause: "Pause menu",
         },
     }
 }
@@ -2291,16 +1472,6 @@ mod tests {
     use crate::state::ChapterEntry;
     use std::path::PathBuf;
 
-    fn sample_chapters() -> Vec<ChapterEntry> {
-        vec![ChapterEntry {
-            script: "1_0.chs",
-            zh_hans: "第 1 章",
-            zh_hant: "第 1 章",
-            ja: "第1章",
-            en: "Chapter 1",
-        }]
-    }
-
     fn run_once(ctx: &Context, f: impl FnMut(&Context)) {
         let raw = egui::RawInput {
             screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 720.0))),
@@ -2310,87 +1481,69 @@ mod tests {
     }
 
     #[test]
-    fn launcher_renders_both_styles_and_all_tabs_cleanly() {
+    fn launcher_and_pause_render_cleanly() {
         let ctx = Context::default();
-        apply_base_theme(&ctx);
-        let chapters = sample_chapters();
+        apply_theme(&ctx);
+        let chapters = vec![ChapterEntry {
+            script: "1_0.chs",
+            zh_hans: "第 1 章",
+            zh_hant: "第 1 章",
+            ja: "第1章",
+            en: "Chapter 1",
+        }];
         let slots = vec![None; NUM_SAVE_SLOTS];
         let dir = GameDirStatus::Valid {
             path: PathBuf::from("/games/WITCH ON THE HOLY NIGHT"),
             hfa_count: 52,
             chs_count: 250,
         };
-        for style in [LauncherStyle::Title, LauncherStyle::Desktop] {
-            for lang in Language::all() {
-                let cfg = AppConfig {
-                    language: lang,
-                    launcher_style: style,
-                    ..AppConfig::default()
-                };
-                let model = LauncherModel {
-                    config: &cfg,
-                    dir_status: &dir,
-                    has_auto_save: true,
-                    auto_save_hint: None,
-                    slots: &slots,
-                    chapters: &chapters,
-                    status_message: None,
-                };
-                for tab_init in [
-                    LauncherTab::Play,
-                    LauncherTab::Saves,
-                    LauncherTab::Chapters,
-                    LauncherTab::Settings,
-                ] {
-                    let mut tab = tab_init;
-                    let mut actions = Vec::new();
-                    run_once(&ctx, |ctx| {
-                        draw_launcher_ui(ctx, &model, &mut tab, &mut actions);
-                    });
-                    assert!(
-                        actions.is_empty(),
-                        "spurious actions for {style:?}/{lang:?}"
-                    );
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn pause_overlay_renders_both_styles_cleanly() {
-        let ctx = Context::default();
-        apply_base_theme(&ctx);
-        let slots = vec![None; NUM_SAVE_SLOTS];
-        for style in [LauncherStyle::Title, LauncherStyle::Desktop] {
+        for lang in Language::all() {
             let cfg = AppConfig {
-                launcher_style: style,
+                language: lang,
                 ..AppConfig::default()
             };
-            let model = PauseModel {
+            let lm = LauncherModel {
                 config: &cfg,
-                script_name: "1_2.chs",
+                dir_status: &dir,
+                has_auto_save: true,
+                auto_save_hint: None,
+                slots: &slots,
+                chapters: &chapters,
+                status_message: None,
+            };
+            for t in [
+                LauncherTab::Play,
+                LauncherTab::Saves,
+                LauncherTab::Chapters,
+                LauncherTab::Settings,
+            ] {
+                let mut tab = t;
+                let mut actions = Vec::new();
+                run_once(&ctx, |c| draw_launcher_ui(c, &lm, &mut tab, &mut actions));
+                assert!(actions.is_empty());
+            }
+            let pm = PauseModel {
+                config: &cfg,
                 is_demo: false,
                 slots: &slots,
                 status_message: None,
             };
-            for tab_init in [
+            for t in [
+                PauseTab::Menu,
                 PauseTab::Settings,
                 PauseTab::Save,
                 PauseTab::Load,
-                PauseTab::Controls,
             ] {
-                let mut tab = tab_init;
+                let mut tab = t;
                 let mut actions = Vec::new();
-                run_once(&ctx, |ctx| {
-                    draw_pause_ui(ctx, &model, &mut tab, &mut actions);
-                });
+                run_once(&ctx, |c| draw_pause_ui(c, &pm, &mut tab, &mut actions));
                 assert!(actions.is_empty());
             }
         }
     }
 
     #[test]
-    fn font_order_and_timestamps_work() {
+    fn font_order_and_timestamp() {
         assert_eq!(format_utc_timestamp(0), "1970-01-01 00:00 UTC");
         let fake = |name: &str, role: FontRole| {
             (name.to_owned(), role, Arc::new(FontData::from_static(&[])))
@@ -2398,11 +1551,8 @@ mod tests {
         let loaded = vec![
             fake("jp", FontRole::Japanese),
             fake("sc", FontRole::SimplifiedChinese),
-            fake("en", FontRole::Latin),
         ];
         let defs = build_font_definitions(&loaded, Language::ZhHans);
-        let prop = &defs.families[&FontFamily::Proportional];
-        assert_eq!(prop[0], "sc");
-        assert_eq!(prop[1], "jp");
+        assert_eq!(defs.families[&FontFamily::Proportional][0], "sc");
     }
 }

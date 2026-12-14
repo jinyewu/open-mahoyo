@@ -141,6 +141,8 @@ pub struct AppConfig {
     pub se_volume: f32,
     pub voice_volume: f32,
     pub fullscreen: bool,
+    pub steam_playtime: bool,
+    pub steam_api_path: Option<PathBuf>,
     pub keybindings: KeyBindings,
 }
 
@@ -154,6 +156,8 @@ impl Default for AppConfig {
             se_volume: 0.90,
             voice_volume: 1.0,
             fullscreen: false,
+            steam_playtime: true,
+            steam_api_path: None,
             keybindings: KeyBindings::default(),
         }
     }
@@ -293,6 +297,7 @@ pub enum GuiAction {
     SetSecondaryLanguage(Option<Language>),
     SetVolumes { bgm: f32, se: f32, voice: f32 },
     SetFullscreen(bool),
+    SetSteamPlaytime(bool),
     ResetKeyBindings,
     CloseBacklog,
     ReplayBacklogVoice(usize),

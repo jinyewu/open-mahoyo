@@ -5,6 +5,7 @@ mod gui;
 mod input;
 mod inspect;
 mod state;
+mod steam;
 mod storage;
 
 use clap::{ArgGroup, Parser};
@@ -59,6 +60,10 @@ struct Cli {
     /// Resume from the automatic exit save (`game-auto.sav`) when using `--game`.
     #[arg(long = "continue", requires = "game")]
     resume: bool,
+
+    /// Optional explicit path to a local `libsteam_api` library for Steam playtime tracking.
+    #[arg(long, value_name = "PATH")]
+    steam_api: Option<PathBuf>,
 }
 
 fn init_tracing() {
@@ -103,6 +108,7 @@ fn run(cli: Cli) -> Result<(), String> {
         smoke_frames: cli.smoke_frames,
         fullscreen: cli.fullscreen,
         mute: cli.mute,
+        steam_api_path: cli.steam_api,
     };
     app::run(mode, opts)
 }

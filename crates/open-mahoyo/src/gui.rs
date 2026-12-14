@@ -60,7 +60,7 @@ const SECONDARY_CHOICES: [Option<Language>; 5] = [
 ];
 
 const VOLUME_STEP: f32 = 0.05;
-const SETTINGS_CORE_ROWS: usize = 6;
+const SETTINGS_CORE_ROWS: usize = 7;
 
 /// Semantic keyboard navigation input routed to the active GUI view.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -491,6 +491,9 @@ fn apply_settings_nav_key(
         }
         (5, NavKey::Left | NavKey::Right | NavKey::Confirm | NavKey::Space) => {
             actions.push(GuiAction::SetFullscreen(!config.fullscreen));
+        }
+        (6, NavKey::Left | NavKey::Right | NavKey::Confirm | NavKey::Space) => {
+            actions.push(GuiAction::SetSteamPlaytime(!config.steam_playtime));
         }
         (r, _) if is_confirm && include_keybindings && (kb_start..kb_end).contains(&r) => {
             *capturing = Some(BindableAction::ALL[r - kb_start]);
@@ -1965,6 +1968,19 @@ fn settings_rows(
             });
         });
     });
+    ui.add_space(4.0);
+
+    run_row(ui, 6, &mut |ui| {
+        ui.horizontal(|ui| {
+            left_label(ui, LABEL_W + 16.0, 24.0, s.steam_playtime);
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let mut sp = config.steam_playtime;
+                if ui.checkbox(&mut sp, "").changed() {
+                    actions.push(GuiAction::SetSteamPlaytime(sp));
+                }
+            });
+        });
+    });
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2408,6 +2424,7 @@ struct Strings {
     se: &'static str,
     voice: &'static str,
     fullscreen: &'static str,
+    steam_playtime: &'static str,
     empty_slot: &'static str,
     save_here: &'static str,
     overwrite: &'static str,
@@ -2481,6 +2498,7 @@ const fn strings(lang: Language) -> &'static Strings {
             se: "音效",
             voice: "语音",
             fullscreen: "全屏",
+            steam_playtime: "Steam 计时",
             empty_slot: "空",
             save_here: "保存",
             overwrite: "覆盖",
@@ -2535,6 +2553,7 @@ const fn strings(lang: Language) -> &'static Strings {
             se: "音效",
             voice: "語音",
             fullscreen: "全螢幕",
+            steam_playtime: "Steam 計時",
             empty_slot: "空",
             save_here: "保存",
             overwrite: "覆蓋",
@@ -2589,6 +2608,7 @@ const fn strings(lang: Language) -> &'static Strings {
             se: "SE",
             voice: "ボイス",
             fullscreen: "全画面",
+            steam_playtime: "Steam 計測",
             empty_slot: "空き",
             save_here: "保存",
             overwrite: "上書き",
@@ -2643,6 +2663,7 @@ const fn strings(lang: Language) -> &'static Strings {
             se: "SE",
             voice: "Voice",
             fullscreen: "Fullscreen",
+            steam_playtime: "Steam Time",
             empty_slot: "Empty",
             save_here: "Save",
             overwrite: "Overwrite",

@@ -7,6 +7,7 @@ use crate::state::{
     AppConfig, BacklogModel, BacklogRecord, BindableAction, ChapterEntry, GameDirStatus, GuiAction,
     KeyBindings, LauncherModel, PauseModel, SaveSlotInfo,
 };
+use crate::steam::SteamPresence;
 use crate::storage;
 use mahoyo_assets::{SteamAssetSource, SyntheticAssetSource};
 use mahoyo_core::{
@@ -58,6 +59,7 @@ pub struct RunOptions {
     pub smoke_frames: Option<u64>,
     pub fullscreen: bool,
     pub mute: bool,
+    pub steam_api_path: Option<PathBuf>,
 }
 
 struct PlaySession {
@@ -109,6 +111,8 @@ struct App {
     auto_save_hint: Option<SaveSlotInfo>,
     status_message: Option<String>,
     play: Option<PlaySession>,
+    steam: Option<SteamPresence>,
+    last_steam_tick: Instant,
     frames: u64,
     failure: Option<String>,
     last_title: String,
@@ -157,6 +161,8 @@ pub fn run(mode: LaunchMode, opts: RunOptions) -> Result<(), String> {
         auto_save_hint: None,
         status_message: None,
         play: None,
+        steam: None,
+        last_steam_tick: Instant::now(),
         frames: 0,
         failure: None,
         last_title: String::new(),
@@ -396,6 +402,7 @@ impl App {
         }
         self.status_message = None;
         self.play = Some(play);
+        self.sync_steam_presence();
         Ok(())
     }
 
@@ -469,7 +476,32 @@ impl App {
         }
     }
 
+    fn sync_steam_presence(&mut self) {
+        let should_connect = self.config.steam_playtime
+            && self.opts.smoke_frames.is_none()
+            && self.play.as_ref().is_some_and(|p| !p.is_demo);
+        if should_connect {
+            if self.steam.is_none() {
+                let explicit = self
+                    .opts
+                    .steam_api_path
+                    .as_deref()
+                    .or(self.config.steam_api_path.as_deref());
+                let game_dir = self
+                    .dir_status
+                    .path()
+                    .map(PathBuf::as_path)
+                    .or(self.config.game_dir.as_deref());
+                self.steam = SteamPresence::connect(explicit, game_dir);
+                self.last_steam_tick = Instant::now();
+            }
+        } else {
+            self.steam = None;
+        }
+    }
+
     fn return_to_launcher(&mut self) {
+        self.steam = None;
         self.auto_save_on_exit();
         if let Some(mut play) = self.play.take() {
             play.media.stop_movie();
@@ -648,6 +680,11 @@ impl App {
                     self.save_config_quiet();
                 }
                 GuiAction::SetFullscreen(fs) => self.apply_fullscreen(fs),
+                GuiAction::SetSteamPlaytime(enabled) => {
+                    self.config.steam_playtime = enabled;
+                    self.save_config_quiet();
+                    self.sync_steam_presence();
+                }
                 GuiAction::ResetKeyBindings => {
                     self.config.keybindings = KeyBindings::default();
                     self.save_config_quiet();
@@ -685,6 +722,7 @@ impl App {
                 }
                 GuiAction::ReturnToLauncher => self.return_to_launcher(),
                 GuiAction::Quit => {
+                    self.steam = None;
                     self.auto_save_on_exit();
                     event_loop.exit();
                 }
@@ -1188,6 +1226,13 @@ impl App {
             }
         }
 
+        if let Some(steam) = &self.steam
+            && now.duration_since(self.last_steam_tick) >= Duration::from_secs(1)
+        {
+            steam.run_callbacks();
+            self.last_steam_tick = now;
+        }
+
         let (title, pause_open, backlog_open, is_demo) = {
             let play = self.play.as_ref().expect("play active");
             let t = if play.out.scene.script_name.is_empty() {
@@ -1486,6 +1531,7 @@ impl ApplicationHandler for App {
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
         if matches!(event, WindowEvent::CloseRequested) {
+            self.steam = None;
             self.auto_save_on_exit();
             event_loop.exit();
             return;
@@ -1650,6 +1696,7 @@ impl ApplicationHandler for App {
     fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
         // macOS Quit menu / Cmd+Q invokes `applicationWillTerminate:` and exits via `exiting()`,
         // never returning from `EventLoop::run_app`.
+        self.steam = None;
         self.auto_save_on_exit();
     }
 }

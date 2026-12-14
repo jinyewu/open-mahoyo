@@ -45,7 +45,7 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 clap = { version = "4", features = ["derive"] }
 sha2 = "0.10"
 
-# Rendering, windowing, text, audio (Metal-first on macOS)
+# Rendering, windowing, text, audio, GUI
 winit = "0.30"
 wgpu = "24"
 pollster = "0.4"
@@ -53,3 +53,8 @@ bytemuck = { version = "1", features = ["derive"] }
 fontdue = "0.9"
 cpal = "0.15"
 lewton = "0.10"
+egui = "=0.31.1"
+egui-wgpu = "=0.31.1"
+egui-winit = { version = "=0.31.1", default-features = false, features = ["wayland", "x11"] }
+rfd = { version = "0.15", default-features = false, features = ["xdg-portal"] }
+steamlocate = "2"

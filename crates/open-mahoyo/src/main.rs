@@ -1,26 +1,26 @@
-//! Native macOS application entrypoint for `open-mahoyo`.
-//! Owned by Claude.
+//! Cross-platform native application entrypoint for `open-mahoyo`.
 
 mod app;
+mod gui;
 mod input;
 mod inspect;
+mod state;
+mod storage;
 
 use clap::{ArgGroup, Parser};
-use mahoyo_assets::{SteamAssetSource, SyntheticAssetSource};
-use mahoyo_core::{AssetSource, Language};
-use mahoyo_vm::{DemoEngine, MahoyoRuntime};
+use mahoyo_assets::SteamAssetSource;
+use mahoyo_core::Language;
 use std::path::PathBuf;
 use std::process::ExitCode;
-use std::sync::Arc;
 use tracing::error;
 use tracing_subscriber::EnvFilter;
 
-/// Native Metal engine for Steam *Witch on the Holy Night* (1.1, App ID 2052410).
+/// Native cross-platform Rust engine for Steam *Witch on the Holy Night* (1.1, App ID 2052410).
 #[derive(Debug, Parser)]
 #[command(name = "open-mahoyo", version, about)]
-#[command(group(ArgGroup::new("mode").required(true).args(["demo", "inspect", "game"])))]
+#[command(group(ArgGroup::new("mode").required(false).args(["demo", "inspect", "game"])))]
 struct Cli {
-    /// Play the built-in synthetic demo script in a Metal window.
+    /// Play the built-in synthetic demo script.
     #[arg(long)]
     demo: bool,
 
@@ -28,17 +28,17 @@ struct Cli {
     #[arg(long, value_name = "GAME_DIR")]
     inspect: Option<PathBuf>,
 
-    /// Run the real game from a Steam 1.1 game directory.
+    /// Run the real game directly from a Steam 1.1 game directory (skips the launcher).
     #[arg(long, value_name = "GAME_DIR")]
     game: Option<PathBuf>,
 
-    /// Starting `.chs` script name for `--game` (e.g. `1_0.chs`, `1_1.chs`, `start_script.chs`).
+    /// Starting `.chs` script name for `--game` (e.g. `1_0.chs`, `1_2.chs`, `start_script.chs`).
     #[arg(long, value_name = "SCRIPT", requires = "game")]
     script: Option<String>,
 
-    /// Text language: zh-Hans | zh-Hant | ja | en.
-    #[arg(long, default_value = "zh-Hans", value_parser = input::parse_language)]
-    lang: Language,
+    /// Text language override: zh-Hans | zh-Hant | ja | en.
+    #[arg(long, value_parser = input::parse_language)]
+    lang: Option<Language>,
 
     /// Emit the `--inspect` report as JSON.
     #[arg(long, conflicts_with_all = ["demo", "game"])]
@@ -84,43 +84,27 @@ fn run_inspect(dir: PathBuf, json: bool) -> Result<(), String> {
 }
 
 fn run(cli: Cli) -> Result<(), String> {
-    let opts = app::RunOptions {
-        smoke_frames: cli.smoke_frames,
-        fullscreen: cli.fullscreen,
-        mute: cli.mute,
-        resume: cli.resume,
-    };
     if let Some(dir) = cli.inspect {
         return run_inspect(dir, cli.json);
     }
-    let session = if let Some(dir) = cli.game {
-        let source = Arc::new(
-            SteamAssetSource::open(&dir)
-                .map_err(|e| format!("cannot open {}: {e}", dir.display()))?,
-        );
-        let engine =
-            MahoyoRuntime::from_steam_script(Arc::clone(&source), cli.lang, cli.script.as_deref())
-                .map_err(|e| format!("failed to start runtime: {e}"))?;
-        let assets: Arc<dyn AssetSource> = source;
-        app::Session {
-            engine: Box::new(engine),
-            assets,
-            language: cli.lang,
-            save_path: app::save_path("game-quick"),
-            auto_save_path: Some(app::save_path("game-auto")),
-            title: "open-mahoyo · 魔法使いの夜".into(),
+    let mode = if let Some(dir) = cli.game {
+        app::LaunchMode::Game {
+            dir,
+            script: cli.script,
+            resume: cli.resume,
         }
+    } else if cli.demo {
+        app::LaunchMode::Demo
     } else {
-        app::Session {
-            engine: Box::new(DemoEngine::new(cli.lang)),
-            assets: Arc::new(SyntheticAssetSource::new()),
-            language: cli.lang,
-            save_path: app::save_path("demo-quick"),
-            auto_save_path: None,
-            title: "open-mahoyo · demo".into(),
-        }
+        app::LaunchMode::Launcher
     };
-    app::run(session, opts)
+    let opts = app::RunOptions {
+        lang_override: cli.lang,
+        smoke_frames: cli.smoke_frames,
+        fullscreen: cli.fullscreen,
+        mute: cli.mute,
+    };
+    app::run(mode, opts)
 }
 
 fn main() -> ExitCode {
@@ -147,8 +131,11 @@ mod tests {
     }
 
     #[test]
-    fn modes_are_exclusive_and_required() {
-        assert!(Cli::try_parse_from(["open-mahoyo"]).is_err());
+    fn modes_are_exclusive_and_default_to_launcher() {
+        let c = Cli::try_parse_from(["open-mahoyo"]).unwrap();
+        assert!(!c.demo && c.game.is_none() && c.inspect.is_none());
+        assert_eq!(c.lang, None);
+
         assert!(Cli::try_parse_from(["open-mahoyo", "--demo", "--game", "/x"]).is_err());
         assert!(
             Cli::try_parse_from(["open-mahoyo", "--demo", "--json"]).is_err(),
@@ -164,7 +151,7 @@ mod tests {
         ])
         .unwrap();
         assert!(c.demo);
-        assert_eq!(c.lang, Language::Ja);
+        assert_eq!(c.lang, Some(Language::Ja));
         assert_eq!(c.smoke_frames, Some(120));
         let c =
             Cli::try_parse_from(["open-mahoyo", "--inspect", "/games/mahoyo", "--json"]).unwrap();
@@ -172,6 +159,5 @@ mod tests {
             c.inspect.as_deref(),
             Some(std::path::Path::new("/games/mahoyo"))
         );
-        assert_eq!(c.lang, Language::ZhHans, "default language");
     }
 }

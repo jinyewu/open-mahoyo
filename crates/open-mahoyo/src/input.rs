@@ -19,7 +19,7 @@ pub enum Action {
     ToggleHideUi,
     ToggleBacklog,
     ScrollBacklog(isize),
-    Quit,
+    TogglePause,
 }
 
 /// `zh-Hans → ja → en → zh-Hant → zh-Hans`.
@@ -82,7 +82,7 @@ pub fn key_action(
     }
     match key {
         Key::Named(NamedKey::Space | NamedKey::Enter) => confirm_action(status, choices, hovered),
-        Key::Named(NamedKey::Escape) => Some(Action::Quit),
+        Key::Named(NamedKey::Escape) => Some(Action::TogglePause),
         Key::Named(NamedKey::ArrowUp) => Some(Action::ScrollBacklog(1)),
         Key::Named(NamedKey::ArrowDown) => Some(Action::ScrollBacklog(-1)),
         Key::Named(NamedKey::PageUp) => Some(Action::ScrollBacklog(4)),
@@ -219,7 +219,7 @@ mod tests {
         let k = |key: Key| key_action(&key, true, false, s, &[], None);
         assert_eq!(k(Key::Named(NamedKey::Space)), Some(Action::Advance));
         assert_eq!(k(Key::Named(NamedKey::Enter)), Some(Action::Advance));
-        assert_eq!(k(Key::Named(NamedKey::Escape)), Some(Action::Quit));
+        assert_eq!(k(Key::Named(NamedKey::Escape)), Some(Action::TogglePause));
         assert_eq!(k(Key::Named(NamedKey::F5)), Some(Action::QuickSave));
         assert_eq!(k(Key::Named(NamedKey::F9)), Some(Action::QuickLoad));
         assert_eq!(k(ch("L")), Some(Action::CycleLanguage));

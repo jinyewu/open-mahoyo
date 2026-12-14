@@ -13,6 +13,7 @@ Built for **Apple Silicon macOS (Metal)** first, and cross-platform by design vi
 - **Live 4-language switching (`L`)**: Instant switching between Simplified Chinese (`zh-Hans`), Traditional Chinese (`zh-Hant`), Japanese (`ja`), and English (`en`), including localized speaker nameplates for 15 main characters.
 - **Native GPU compositing**: 60 Hz fixed-step simulation, Retina/HiDPI 16:9 letterboxing, `uv_rect` sprite cropping, screen shake, black/white fade overlays, and premultiplied Normal / Add / Multiply / Screen blend modes.
 - **3-bus audio & video**: Ogg Vorbis (`.hw`) decoding with BGM crossfade, multi-channel SE, Voice auto-ducking, and hardware-accelerated H.264/MP4 playback via local `ffmpeg`.
+- **Cross-platform desktop GUI**: Launch with no arguments for a clean Launcher (Steam library auto-detection via `steamlocate`, native OS folder picker via `rfd`, Continue / New Game, 8 save slots, 13-chapter jump list, BGM/SE/Voice volume sliders, language & fullscreen settings), plus an in-game `Esc` pause & save/load overlay.
 - **Quality-of-life VN UI**: Scrollable dialogue backlog (`B` / scroll up), hide-UI pure CG mode (`V` / right-click), toggleable shortcut bar (`H`), quick save/load (`F5` / `F9`), and atomic exit auto-save with `--continue`.
 
 ## Requirements
@@ -27,12 +28,15 @@ Built for **Apple Silicon macOS (Metal)** first, and cross-platform by design vi
 # Build release binary
 cargo build --release -p open-mahoyo --locked
 
-# Start from the beginning (Simplified Chinese)
+# Launch the cross-platform GUI (auto-detects Steam install, no flags needed)
+./target/release/open-mahoyo
+
+# Or launch directly into the game from CLI
 ./target/release/open-mahoyo \
   --game "/path/to/WITCH ON THE HOLY NIGHT" \
   --lang zh-Hans
 
-# Resume from automatic exit save
+# Resume directly from automatic exit save
 ./target/release/open-mahoyo \
   --game "/path/to/WITCH ON THE HOLY NIGHT" \
   --continue
@@ -58,7 +62,8 @@ cargo build --release -p open-mahoyo --locked
 | `1`–`9` | Select choice |
 | `F5` / `F9` | Quick save / quick load |
 | `F` | Toggle fullscreen |
-| `Esc` / `Cmd+Q` | Quit (with atomic auto-save) |
+| `Esc` | Open / close in-game pause menu (Save/Load, Volume, Language, Quit) |
+| `Cmd+Q` / Close Window | Quit (with atomic auto-save) |
 
 ## Workspace Architecture
 

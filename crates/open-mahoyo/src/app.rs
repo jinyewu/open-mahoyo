@@ -1,14 +1,22 @@
-//! winit application: Metal window, 60 Hz fixed-step engine loop, input, quick save/load.
+//! Cross-platform `winit` application: unified Launcher + 60 Hz fixed-step VN runtime +
+//! `egui` pause/settings overlay.
 
+use crate::gui::GuiLayer;
 use crate::input::{Action, confirm_action, key_action, next_language};
-use mahoyo_core::{
-    AssetSource, Engine, FrameOutput, InputEvent, Language, MediaCommand, RunStatus,
+use crate::state::{
+    AppConfig, ChapterEntry, GameDirStatus, GuiAction, LauncherModel, PauseModel, SaveSlotInfo,
 };
-use mahoyo_media::MediaPlayer;
+use crate::storage;
+use mahoyo_assets::{SteamAssetSource, SyntheticAssetSource};
+use mahoyo_core::{
+    AssetSource, ColorRgba, Engine, FrameOutput, InputEvent, Language, MediaCommand, RunStatus,
+};
+use mahoyo_media::{Bus, MediaPlayer};
 use mahoyo_render::{FrameStatus, Renderer};
 use mahoyo_text::{
     BacklogEntry, BacklogView, DialogueRenderer, UiFrame, UiMessage, hit_test_choice,
 };
+use mahoyo_vm::{DemoEngine, MahoyoRuntime};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -17,6 +25,7 @@ use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
 use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
+use winit::keyboard::{Key, NamedKey};
 use winit::window::{Fullscreen, Window, WindowId};
 
 /// Fixed simulation step (60 Hz).
@@ -24,30 +33,35 @@ pub const STEP: Duration = Duration::from_nanos(16_666_667);
 const MAX_STEPS_PER_FRAME: u32 = 8;
 const TOAST_TIME: Duration = Duration::from_millis(1800);
 const MAX_BACKLOG: usize = 300;
+const LAUNCHER_CLEAR: ColorRgba = ColorRgba {
+    r: 0.02,
+    g: 0.035,
+    b: 0.105,
+    a: 1.0,
+};
 
-pub struct Session {
-    pub engine: Box<dyn Engine>,
-    pub assets: Arc<dyn AssetSource>,
-    pub language: Language,
-    pub save_path: PathBuf,
-    pub auto_save_path: Option<PathBuf>,
-    pub title: String,
+#[derive(Debug, Clone)]
+pub enum LaunchMode {
+    Launcher,
+    Game {
+        dir: PathBuf,
+        script: Option<String>,
+        resume: bool,
+    },
+    Demo,
 }
 
 #[derive(Debug, Clone, Default)]
 pub struct RunOptions {
+    pub lang_override: Option<Language>,
     pub smoke_frames: Option<u64>,
     pub fullscreen: bool,
     pub mute: bool,
-    pub resume: bool,
 }
 
-struct App {
-    session: Session,
-    opts: RunOptions,
-    window: Option<Arc<Window>>,
-    renderer: Option<Renderer>,
-    ui: DialogueRenderer,
+struct PlaySession {
+    engine: Box<dyn Engine>,
+    assets: Arc<dyn AssetSource>,
     media: MediaPlayer,
     out: FrameOutput,
     pending: Vec<InputEvent>,
@@ -55,10 +69,7 @@ struct App {
     accumulator: Duration,
     hovered: Option<usize>,
     toast: Option<(String, Instant)>,
-    frames: u64,
     halted: bool,
-    failure: Option<String>,
-    last_title_script: String,
     show_hint: bool,
     hide_ui: bool,
     backlog: Vec<BacklogEntry>,
@@ -66,77 +77,91 @@ struct App {
     backlog_scroll: usize,
     scroll_accum: f32,
     last_logged_key: Option<(String, usize)>,
+    pause_open: bool,
+    is_demo: bool,
     auto_save_dirty: bool,
     auto_saved: bool,
+    save_path: PathBuf,
+    auto_save_path: Option<PathBuf>,
+    title_prefix: String,
 }
 
-pub fn run(session: Session, opts: RunOptions) -> Result<(), String> {
+struct App {
+    config: AppConfig,
+    opts: RunOptions,
+    window: Option<Arc<Window>>,
+    renderer: Option<Renderer>,
+    gui: Option<GuiLayer>,
+    ui: DialogueRenderer,
+    dir_status: GameDirStatus,
+    chapters: Vec<ChapterEntry>,
+    slots: Vec<Option<SaveSlotInfo>>,
+    has_auto_save: bool,
+    auto_save_hint: Option<SaveSlotInfo>,
+    status_message: Option<String>,
+    play: Option<PlaySession>,
+    frames: u64,
+    failure: Option<String>,
+    last_title: String,
+}
+
+pub fn run(mode: LaunchMode, opts: RunOptions) -> Result<(), String> {
+    let mut config = storage::load_config();
+    if let Some(lang) = opts.lang_override {
+        config.language = lang;
+    }
+    if opts.fullscreen {
+        config.fullscreen = true;
+    }
+
     let mut ui = DialogueRenderer::with_system_fonts();
     if ui.has_fonts() {
-        ui.warm_up(session.language);
+        ui.warm_up(config.language);
     } else {
         warn!("no system CJK fonts found; dialogue text will not be drawn");
     }
-    let media = if opts.mute {
-        MediaPlayer::disabled(Arc::clone(&session.assets))
-    } else {
-        MediaPlayer::new(Arc::clone(&session.assets))
-    };
-    let out = FrameOutput {
-        scene: session.engine.current_snapshot(),
-        media: Vec::new(),
-        status: RunStatus::Running,
-    };
+
     let mut app = App {
-        session,
+        config,
         opts,
         window: None,
         renderer: None,
+        gui: None,
         ui,
-        media,
-        out,
-        pending: Vec::new(),
-        last_tick: None,
-        accumulator: Duration::ZERO,
-        hovered: None,
-        toast: None,
+        dir_status: GameDirStatus::Unset,
+        chapters: Vec::new(),
+        slots: Vec::new(),
+        has_auto_save: false,
+        auto_save_hint: None,
+        status_message: None,
+        play: None,
         frames: 0,
-        halted: false,
         failure: None,
-        last_title_script: String::new(),
-        show_hint: true,
-        hide_ui: false,
-        backlog: Vec::new(),
-        backlog_open: false,
-        backlog_scroll: 0,
-        scroll_accum: 0.0,
-        last_logged_key: None,
-        auto_save_dirty: false,
-        auto_saved: false,
+        last_title: String::new(),
     };
-    let auto_save_exists = app
-        .session
-        .auto_save_path
-        .as_ref()
-        .is_some_and(|p| p.exists());
-    if !auto_save_exists {
-        app.auto_save_dirty = true;
-    }
-    if app.opts.resume
-        && let Some(auto_path) = app.session.auto_save_path.clone()
-        && let Ok(bytes) = std::fs::read(&auto_path)
-    {
-        match app.session.engine.load_state(&bytes) {
-            Ok(()) => {
-                app.sync_language_from_engine();
-                app.out.scene = app.session.engine.current_snapshot();
-                app.auto_save_dirty = true;
-                info!(path = %auto_path.display(), "resumed from auto-save");
-                app.notify(UiMessage::AutoResumed);
+    app.refresh_saves();
+
+    match mode {
+        LaunchMode::Launcher => {
+            if let Some(dir) = app.config.game_dir.clone() {
+                app.set_game_dir(dir, false);
+            } else if let Some(dir) = storage::detect_steam_game_dir() {
+                app.set_game_dir(dir, true);
             }
-            Err(err) => warn!(%err, "failed to load auto-save; starting fresh"),
+        }
+        LaunchMode::Game {
+            dir,
+            script,
+            resume,
+        } => {
+            app.set_game_dir(dir, true);
+            app.start_steam_session(script.as_deref(), resume, None)?;
+        }
+        LaunchMode::Demo => {
+            app.start_demo_session();
         }
     }
+
     let event_loop = EventLoop::new().map_err(|e| format!("event loop: {e}"))?;
     event_loop.set_control_flow(ControlFlow::Wait);
     event_loop
@@ -150,131 +175,875 @@ pub fn run(session: Session, opts: RunOptions) -> Result<(), String> {
 }
 
 impl App {
-    fn notify(&mut self, msg: UiMessage) {
-        self.toast = Some((
-            msg.text(self.session.language).to_owned(),
-            Instant::now() + TOAST_TIME,
-        ));
+    fn refresh_saves(&mut self) {
+        self.slots = storage::list_save_slots();
+        self.has_auto_save = storage::save_path("game-auto").is_file();
+        self.auto_save_hint = if self.has_auto_save {
+            storage::load_auto_save_meta()
+        } else {
+            None
+        };
     }
 
-    fn choices_active(&self) -> bool {
-        self.out.status == RunStatus::WaitingForChoice && !self.out.scene.choices.is_empty()
-    }
-
-    fn sync_language_from_engine(&mut self) {
-        if let Some(lang) = self.session.engine.language()
-            && lang != self.session.language
-        {
-            self.session.language = lang;
-            self.ui.warm_up(lang);
+    fn save_config_quiet(&self) {
+        if let Err(err) = storage::save_config(&self.config) {
+            warn!(%err, "failed to save config.json");
         }
     }
 
-    fn perform(&mut self, action: Action, event_loop: &ActiveEventLoop) {
-        // Never drop Ctrl/skip release behind a modal overlay.
-        if matches!(action, Action::SkipHeld(false)) {
-            self.pending.push(InputEvent::SkipHeld(false));
+    fn set_game_dir(&mut self, path: PathBuf, persist: bool) {
+        let status = storage::validate_game_dir(&path);
+        self.chapters = if status.is_valid() {
+            SteamAssetSource::open(&path)
+                .map(|src| storage::available_chapters(&src))
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        if status.is_valid() {
+            self.config.game_dir = Some(path);
+            if persist {
+                self.save_config_quiet();
+            }
+        }
+        self.dir_status = status;
+    }
+
+    fn apply_volumes_to(&self, media: &MediaPlayer) {
+        media
+            .audio()
+            .set_bus_volume(Bus::Bgm, self.config.bgm_volume);
+        media.audio().set_bus_volume(Bus::Se, self.config.se_volume);
+        media
+            .audio()
+            .set_bus_volume(Bus::Voice, self.config.voice_volume);
+    }
+
+    fn new_media(&self, assets: Arc<dyn AssetSource>) -> MediaPlayer {
+        let media = if self.opts.mute {
+            MediaPlayer::disabled(assets)
+        } else {
+            MediaPlayer::new(assets)
+        };
+        self.apply_volumes_to(&media);
+        media
+    }
+
+    fn start_steam_session(
+        &mut self,
+        script: Option<&str>,
+        resume_auto: bool,
+        load_slot: Option<usize>,
+    ) -> Result<(), String> {
+        let dir = self
+            .dir_status
+            .path()
+            .cloned()
+            .or_else(|| self.config.game_dir.clone())
+            .ok_or_else(|| "Steam game directory is not configured".to_string())?;
+        let source = Arc::new(
+            SteamAssetSource::open(&dir)
+                .map_err(|e| format!("cannot open {}: {e}", dir.display()))?,
+        );
+        self.chapters = storage::available_chapters(&source);
+        let mut engine =
+            MahoyoRuntime::from_steam_script(Arc::clone(&source), self.config.language, script)
+                .map_err(|e| format!("failed to start runtime: {e}"))?;
+
+        let auto_path = storage::save_path("game-auto");
+        let mut auto_save_dirty = !auto_path.exists();
+        let mut initial_toast = None;
+
+        if let Some(slot) = load_slot {
+            let bytes = storage::read_slot_save(slot)?;
+            engine
+                .load_state(&bytes)
+                .map_err(|e| format!("failed to load slot {slot}: {e}"))?;
+            auto_save_dirty = true;
+            initial_toast = Some(UiMessage::QuickLoaded);
+        } else if resume_auto && let Ok(bytes) = std::fs::read(&auto_path) {
+            match engine.load_state(&bytes) {
+                Ok(()) => {
+                    auto_save_dirty = true;
+                    initial_toast = Some(UiMessage::AutoResumed);
+                    info!(path = %auto_path.display(), "resumed from auto-save");
+                }
+                Err(err) => warn!(%err, "failed to load auto-save; starting fresh"),
+            }
+        }
+
+        let lang = engine.language();
+        if lang != self.config.language {
+            self.config.language = lang;
+            self.ui.warm_up(lang);
+            if let Some(gui) = &mut self.gui {
+                gui.set_language(lang);
+            }
+        }
+
+        let scene = engine.current_snapshot();
+        let assets: Arc<dyn AssetSource> = source;
+        let media = self.new_media(Arc::clone(&assets));
+        let mut play = PlaySession {
+            engine: Box::new(engine),
+            assets,
+            media,
+            out: FrameOutput {
+                scene,
+                media: Vec::new(),
+                status: RunStatus::Running,
+            },
+            pending: Vec::new(),
+            last_tick: None,
+            accumulator: Duration::ZERO,
+            hovered: None,
+            toast: None,
+            halted: false,
+            show_hint: true,
+            hide_ui: false,
+            backlog: Vec::new(),
+            backlog_open: false,
+            backlog_scroll: 0,
+            scroll_accum: 0.0,
+            last_logged_key: None,
+            pause_open: false,
+            is_demo: false,
+            auto_save_dirty,
+            auto_saved: false,
+            save_path: storage::save_path("game-quick"),
+            auto_save_path: Some(auto_path),
+            title_prefix: "open-mahoyo · 魔法使いの夜".into(),
+        };
+        if let Some(msg) = initial_toast {
+            play.toast = Some((
+                msg.text(self.config.language).to_owned(),
+                Instant::now() + TOAST_TIME,
+            ));
+        }
+        if let Some(r) = &mut self.renderer {
+            r.clear_video_frame();
+        }
+        self.status_message = None;
+        self.play = Some(play);
+        Ok(())
+    }
+
+    fn start_demo_session(&mut self) {
+        let engine = DemoEngine::new(self.config.language);
+        let scene = engine.current_snapshot();
+        let assets: Arc<dyn AssetSource> = Arc::new(SyntheticAssetSource::new());
+        let media = self.new_media(Arc::clone(&assets));
+        if let Some(r) = &mut self.renderer {
+            r.clear_video_frame();
+        }
+        self.status_message = None;
+        self.play = Some(PlaySession {
+            engine: Box::new(engine),
+            assets,
+            media,
+            out: FrameOutput {
+                scene,
+                media: Vec::new(),
+                status: RunStatus::Running,
+            },
+            pending: Vec::new(),
+            last_tick: None,
+            accumulator: Duration::ZERO,
+            hovered: None,
+            toast: None,
+            halted: false,
+            show_hint: true,
+            hide_ui: false,
+            backlog: Vec::new(),
+            backlog_open: false,
+            backlog_scroll: 0,
+            scroll_accum: 0.0,
+            last_logged_key: None,
+            pause_open: false,
+            is_demo: true,
+            auto_save_dirty: false,
+            auto_saved: false,
+            save_path: storage::save_path("demo-quick"),
+            auto_save_path: None,
+            title_prefix: "open-mahoyo · demo".into(),
+        });
+    }
+
+    fn auto_save_on_exit(&mut self) {
+        let Some(play) = self.play.as_mut() else {
+            return;
+        };
+        if play.auto_saved
+            || self.opts.smoke_frames.is_some()
+            || play.halted
+            || self.frames == 0
+            || !play.auto_save_dirty
+            || play.out.status == RunStatus::Finished
+        {
             return;
         }
-        if self.backlog_open {
+        let Some(path) = &play.auto_save_path else {
+            return;
+        };
+        play.auto_saved = true;
+        if let Ok(bytes) = play.engine.save_state()
+            && storage::write_file_atomic(path, &bytes).is_ok()
+        {
+            let info = storage::build_slot_info(0, &play.out.scene, self.config.language);
+            let _ = storage::write_auto_save_meta(&info);
+            info!(path = %path.display(), "auto-saved on exit");
+        }
+    }
+
+    fn return_to_launcher(&mut self) {
+        self.auto_save_on_exit();
+        if let Some(mut play) = self.play.take() {
+            play.media.stop_movie();
+            play.media.apply(&[
+                MediaCommand::StopBgm { fade_ms: 0 },
+                MediaCommand::StopVoice,
+                MediaCommand::StopSe { channel: None },
+            ]);
+        }
+        if let Some(r) = &mut self.renderer {
+            r.clear_video_frame();
+        }
+        self.refresh_saves();
+        self.status_message = None;
+        self.update_window_title("open-mahoyo");
+    }
+
+    fn update_window_title(&mut self, title: &str) {
+        if title != self.last_title {
+            self.last_title = title.to_owned();
+            if let Some(w) = &self.window {
+                w.set_title(title);
+            }
+        }
+    }
+
+    fn apply_fullscreen(&mut self, fullscreen: bool) {
+        self.config.fullscreen = fullscreen;
+        if let Some(w) = &self.window {
+            let mode = fullscreen.then_some(Fullscreen::Borderless(None));
+            w.set_fullscreen(mode);
+        }
+        self.save_config_quiet();
+    }
+
+    fn set_language(&mut self, lang: Language) {
+        self.config.language = lang;
+        self.ui.warm_up(lang);
+        if let Some(gui) = &mut self.gui {
+            gui.set_language(lang);
+        }
+        if let Some(play) = self.play.as_mut() {
+            play.auto_save_dirty = true;
+            play.pending.push(InputEvent::SetLanguage(lang));
+        }
+        self.save_config_quiet();
+    }
+
+    fn handle_gui_actions(&mut self, actions: Vec<GuiAction>, event_loop: &ActiveEventLoop) {
+        for action in actions {
             match action {
-                Action::ToggleBacklog | Action::ToggleHideUi | Action::Quit => {
-                    self.backlog_open = false;
-                    self.scroll_accum = 0.0;
-                    self.last_tick = Some(Instant::now());
-                    self.accumulator = Duration::ZERO;
+                GuiAction::PickGameDir => {
+                    if let Some(folder) = rfd::FileDialog::new().pick_folder() {
+                        self.set_game_dir(folder, true);
+                        self.status_message = None;
+                    }
                 }
-                Action::ScrollBacklog(delta) => self.scroll_backlog(delta),
+                GuiAction::AutoDetectGameDir => {
+                    if let Some(folder) = storage::detect_steam_game_dir() {
+                        self.set_game_dir(folder, true);
+                        self.status_message = None;
+                    } else {
+                        self.status_message = Some(
+                            "Could not auto-detect Steam install (App ID 2052410). Use Browse…"
+                                .into(),
+                        );
+                    }
+                }
+                GuiAction::ContinueAutoSave => {
+                    if let Err(err) = self.start_steam_session(None, true, None) {
+                        self.status_message = Some(err);
+                    }
+                }
+                GuiAction::StartNewGame => {
+                    if let Err(err) = self.start_steam_session(None, false, None) {
+                        self.status_message = Some(err);
+                    }
+                }
+                GuiAction::StartChapter(script) => {
+                    if let Err(err) = self.start_steam_session(Some(&script), false, None) {
+                        self.status_message = Some(err);
+                    }
+                }
+                GuiAction::StartDemo => {
+                    self.start_demo_session();
+                }
+                GuiAction::SaveSlot(slot) => {
+                    let result = if let Some(play) = self.play.as_ref() {
+                        if play.is_demo {
+                            Err("Save slots are disabled in demo mode".into())
+                        } else {
+                            play.engine
+                                .save_state()
+                                .map_err(|e| e.to_string())
+                                .and_then(|bytes| {
+                                    let info = storage::build_slot_info(
+                                        slot,
+                                        &play.out.scene,
+                                        self.config.language,
+                                    );
+                                    storage::write_slot_save(slot, &bytes, &info)
+                                })
+                        }
+                    } else {
+                        Err("No active game".into())
+                    };
+                    match result {
+                        Ok(()) => {
+                            self.refresh_saves();
+                            self.status_message = Some(format!("Saved to slot {slot:02}"));
+                        }
+                        Err(err) => self.status_message = Some(err),
+                    }
+                }
+                GuiAction::LoadSlot(slot) => {
+                    if self.play.is_some() {
+                        self.load_slot_into_active(slot);
+                    } else if let Err(err) = self.start_steam_session(None, false, Some(slot)) {
+                        self.status_message = Some(err);
+                    }
+                }
+                GuiAction::DeleteSlot(slot) => match storage::delete_slot_save(slot) {
+                    Ok(()) => {
+                        self.refresh_saves();
+                        self.status_message = Some(format!("Deleted slot {slot:02}"));
+                    }
+                    Err(err) => self.status_message = Some(err),
+                },
+                GuiAction::SetLanguage(lang) => self.set_language(lang),
+                GuiAction::SetVolumes { bgm, se, voice } => {
+                    self.config.bgm_volume = bgm.clamp(0.0, 1.0);
+                    self.config.se_volume = se.clamp(0.0, 1.0);
+                    self.config.voice_volume = voice.clamp(0.0, 1.0);
+                    if let Some(play) = &self.play {
+                        self.apply_volumes_to(&play.media);
+                    }
+                    self.save_config_quiet();
+                }
+                GuiAction::SetFullscreen(fs) => self.apply_fullscreen(fs),
+                GuiAction::ResumeGame => {
+                    if let Some(play) = self.play.as_mut() {
+                        play.pause_open = false;
+                        play.last_tick = Some(Instant::now());
+                        play.accumulator = Duration::ZERO;
+                    }
+                    self.status_message = None;
+                }
+                GuiAction::ReturnToLauncher => self.return_to_launcher(),
+                GuiAction::Quit => {
+                    self.auto_save_on_exit();
+                    event_loop.exit();
+                }
+            }
+        }
+    }
+
+    fn load_slot_into_active(&mut self, slot: usize) {
+        let bytes = match storage::read_slot_save(slot) {
+            Ok(b) => b,
+            Err(err) => {
+                self.status_message = Some(err);
+                return;
+            }
+        };
+        let Some(play) = self.play.as_mut() else {
+            return;
+        };
+        if play.is_demo {
+            self.status_message = Some("Cannot load game slots in demo mode".into());
+            return;
+        }
+        match play.engine.load_state(&bytes) {
+            Ok(()) => {
+                play.media.apply(&[
+                    MediaCommand::StopVoice,
+                    MediaCommand::StopSe { channel: None },
+                ]);
+                play.media.stop_movie();
+                if let Some(r) = &mut self.renderer {
+                    r.clear_video_frame();
+                }
+                if let Some(lang) = play.engine.language()
+                    && lang != self.config.language
+                {
+                    self.config.language = lang;
+                    self.ui.warm_up(lang);
+                    if let Some(gui) = &mut self.gui {
+                        gui.set_language(lang);
+                    }
+                }
+                play.backlog.clear();
+                play.backlog_scroll = 0;
+                play.last_logged_key = None;
+                play.out.scene = play.engine.current_snapshot();
+                play.auto_save_dirty = true;
+                play.halted = false;
+                play.hovered = None;
+                play.pause_open = false;
+                play.last_tick = Some(Instant::now());
+                play.accumulator = Duration::ZERO;
+                play.toast = Some((
+                    UiMessage::QuickLoaded.text(self.config.language).to_owned(),
+                    Instant::now() + TOAST_TIME,
+                ));
+                self.status_message = None;
+            }
+            Err(err) => {
+                error!(%err, slot, "slot load failed");
+                self.status_message = Some(format!("Load failed: {err}"));
+            }
+        }
+    }
+
+    fn perform_game_action(&mut self, action: Action) {
+        let lang = self.config.language;
+        let Some(play) = self.play.as_mut() else {
+            return;
+        };
+        // Never drop Ctrl/skip release behind a modal overlay.
+        if matches!(action, Action::SkipHeld(false)) {
+            play.pending.push(InputEvent::SkipHeld(false));
+            return;
+        }
+        if play.backlog_open {
+            match action {
+                Action::ToggleBacklog | Action::ToggleHideUi | Action::TogglePause => {
+                    play.backlog_open = false;
+                    play.scroll_accum = 0.0;
+                    play.last_tick = Some(Instant::now());
+                    play.accumulator = Duration::ZERO;
+                }
+                Action::ScrollBacklog(delta) => play.scroll_backlog(delta),
                 _ => {}
             }
             return;
         }
-        if self.hide_ui {
+        if play.hide_ui {
             match action {
-                Action::Advance | Action::ToggleHideUi | Action::Quit => {
-                    self.hide_ui = false;
+                Action::Advance | Action::ToggleHideUi | Action::TogglePause => {
+                    play.hide_ui = false;
                 }
-                Action::ToggleFullscreen => self.toggle_fullscreen(),
+                Action::ToggleFullscreen => {
+                    let fs = !self.config.fullscreen;
+                    self.apply_fullscreen(fs);
+                }
                 _ => {}
             }
             return;
         }
         match action {
             Action::Advance => {
-                self.auto_save_dirty = true;
-                self.pending.push(InputEvent::Advance);
+                play.auto_save_dirty = true;
+                play.pending.push(InputEvent::Advance);
             }
             Action::Select(pos) => {
-                if let Some(c) = self.out.scene.choices.get(pos) {
-                    self.auto_save_dirty = true;
+                if let Some(c) = play.out.scene.choices.get(pos) {
+                    play.auto_save_dirty = true;
                     info!(choice = c.index, label = %c.label, "choice selected");
-                    self.pending.push(InputEvent::SelectChoice(c.index));
-                    self.hovered = None;
+                    play.pending.push(InputEvent::SelectChoice(c.index));
+                    play.hovered = None;
                 }
             }
             Action::SkipMovie => {
-                self.auto_save_dirty = true;
-                self.pending.extend(self.media.skip_movie());
+                play.auto_save_dirty = true;
+                play.pending.extend(play.media.skip_movie());
             }
             Action::CycleLanguage => {
-                self.auto_save_dirty = true;
-                let lang = next_language(self.session.language);
-                self.session.language = lang;
-                self.pending.push(InputEvent::SetLanguage(lang));
-                self.ui.warm_up(lang);
-                info!(%lang, "language switched");
-                self.notify(UiMessage::LanguageChanged);
+                let next = next_language(lang);
+                self.set_language(next);
+                if let Some(p) = self.play.as_mut() {
+                    p.notify(next, UiMessage::LanguageChanged);
+                }
+                info!(lang = %next, "language switched");
             }
             Action::QuickSave => self.quick_save(),
             Action::QuickLoad => self.quick_load(),
             Action::ToggleAuto => {
-                self.auto_save_dirty = true;
-                self.pending.push(InputEvent::ToggleAuto);
-                self.notify(UiMessage::AutoToggled);
+                play.auto_save_dirty = true;
+                play.pending.push(InputEvent::ToggleAuto);
+                play.notify(lang, UiMessage::AutoToggled);
             }
             Action::SkipHeld(held) => {
                 if held {
-                    self.auto_save_dirty = true;
+                    play.auto_save_dirty = true;
                 }
-                self.pending.push(InputEvent::SkipHeld(held));
+                play.pending.push(InputEvent::SkipHeld(held));
             }
-            Action::ToggleFullscreen => self.toggle_fullscreen(),
-            Action::ToggleHint => self.show_hint = !self.show_hint,
+            Action::ToggleFullscreen => {
+                let fs = !self.config.fullscreen;
+                self.apply_fullscreen(fs);
+            }
+            Action::ToggleHint => play.show_hint = !play.show_hint,
             Action::ToggleHideUi => {
-                if self.out.status != RunStatus::PlayingMovie {
-                    self.hide_ui = true;
-                    self.pending.push(InputEvent::SkipHeld(false));
+                if play.out.status != RunStatus::PlayingMovie {
+                    play.hide_ui = true;
+                    play.pending.push(InputEvent::SkipHeld(false));
                 }
             }
             Action::ToggleBacklog => {
-                if self.out.status != RunStatus::PlayingMovie {
-                    self.backlog_open = true;
-                    self.backlog_scroll = 0;
-                    self.scroll_accum = 0.0;
-                    self.pending.push(InputEvent::SkipHeld(false));
+                if play.out.status != RunStatus::PlayingMovie {
+                    play.backlog_open = true;
+                    play.backlog_scroll = 0;
+                    play.scroll_accum = 0.0;
+                    play.pending.push(InputEvent::SkipHeld(false));
                 }
             }
             Action::ScrollBacklog(delta) if delta > 0 => {
-                if self.out.status != RunStatus::PlayingMovie {
-                    self.backlog_open = true;
-                    self.backlog_scroll = 0;
-                    self.scroll_accum = 0.0;
-                    self.pending.push(InputEvent::SkipHeld(false));
+                if play.out.status != RunStatus::PlayingMovie {
+                    play.backlog_open = true;
+                    play.backlog_scroll = 0;
+                    play.scroll_accum = 0.0;
+                    play.pending.push(InputEvent::SkipHeld(false));
                 }
             }
             Action::ScrollBacklog(_) => {}
-            Action::Quit => event_loop.exit(),
+            Action::TogglePause => {
+                play.pause_open = true;
+                play.pending.push(InputEvent::SkipHeld(false));
+                if let Some(gui) = &mut self.gui {
+                    gui.reset_pause_tab();
+                }
+                self.refresh_saves();
+                self.status_message = None;
+            }
         }
     }
 
-    fn toggle_fullscreen(&self) {
-        if let Some(w) = &self.window {
-            let fs = w
-                .fullscreen()
-                .is_none()
-                .then_some(Fullscreen::Borderless(None));
-            w.set_fullscreen(fs);
+    fn quick_save(&mut self) {
+        let lang = self.config.language;
+        let Some(play) = self.play.as_mut() else {
+            return;
+        };
+        let path = &play.save_path;
+        let result = play
+            .engine
+            .save_state()
+            .map_err(|e| e.to_string())
+            .and_then(|bytes| storage::write_file_atomic(path, &bytes));
+        match result {
+            Ok(()) => {
+                info!(path = %path.display(), "quick saved");
+                play.notify(lang, UiMessage::QuickSaved);
+            }
+            Err(err) => {
+                error!(%err, "quick save failed");
+                play.notify(lang, UiMessage::SaveFailed);
+            }
         }
+    }
+
+    fn quick_load(&mut self) {
+        let Some(play) = self.play.as_mut() else {
+            return;
+        };
+        let path = play.save_path.clone();
+        let bytes = match std::fs::read(&path) {
+            Ok(b) => b,
+            Err(_) => {
+                let lang = self.config.language;
+                play.notify(lang, UiMessage::NoQuickSave);
+                return;
+            }
+        };
+        match play.engine.load_state(&bytes) {
+            Ok(()) => {
+                info!(path = %path.display(), "quick loaded");
+                play.media.apply(&[
+                    MediaCommand::StopVoice,
+                    MediaCommand::StopSe { channel: None },
+                ]);
+                play.media.stop_movie();
+                if let Some(r) = &mut self.renderer {
+                    r.clear_video_frame();
+                }
+                if let Some(lang) = play.engine.language()
+                    && lang != self.config.language
+                {
+                    self.config.language = lang;
+                    self.ui.warm_up(lang);
+                    if let Some(gui) = &mut self.gui {
+                        gui.set_language(lang);
+                    }
+                }
+                let lang = self.config.language;
+                play.backlog.clear();
+                play.backlog_scroll = 0;
+                play.last_logged_key = None;
+                play.out.scene = play.engine.current_snapshot();
+                play.auto_save_dirty = true;
+                play.halted = false;
+                play.hovered = None;
+                play.notify(lang, UiMessage::QuickLoaded);
+            }
+            Err(err) => {
+                error!(%err, "quick load failed");
+                let lang = self.config.language;
+                play.notify(lang, UiMessage::LoadFailed);
+            }
+        }
+    }
+
+    fn gui_active(&self) -> bool {
+        self.play.as_ref().is_none_or(|p| p.pause_open)
+    }
+
+    fn redraw(&mut self, event_loop: &ActiveEventLoop) {
+        if self.play.is_none() {
+            self.redraw_launcher(event_loop);
+        } else {
+            self.redraw_playing(event_loop);
+        }
+    }
+
+    fn redraw_launcher(&mut self, event_loop: &ActiveEventLoop) {
+        self.update_window_title("open-mahoyo");
+        let (Some(window), Some(gui)) = (self.window.clone(), self.gui.as_mut()) else {
+            return;
+        };
+        let model = LauncherModel {
+            config: &self.config,
+            dir_status: &self.dir_status,
+            has_auto_save: self.has_auto_save,
+            auto_save_hint: self.auto_save_hint.as_ref(),
+            slots: &self.slots,
+            chapters: &self.chapters,
+            status_message: self.status_message.as_deref(),
+        };
+        let (output, actions) = gui.run_launcher(&window, &model);
+        let ppp = output.pixels_per_point;
+        let wants_repaint = output
+            .viewport_output
+            .get(&egui::ViewportId::ROOT)
+            .is_some_and(|v| v.repaint_delay.is_zero());
+
+        let Some(renderer) = self.renderer.as_mut() else {
+            return;
+        };
+        let status = renderer.render_clear_with_overlay(
+            LAUNCHER_CLEAR,
+            |device, queue, encoder, view, _fmt, w, h| {
+                gui.render(device, queue, encoder, view, w, h, ppp, output);
+            },
+        );
+        match status {
+            Ok(FrameStatus::Presented | FrameStatus::Skipped) => self.frames += 1,
+            Err(err) => {
+                self.failure = Some(format!("render failed: {err}"));
+                event_loop.exit();
+                return;
+            }
+        }
+
+        if let Some(limit) = self.opts.smoke_frames
+            && self.frames >= limit
+        {
+            let info = renderer.adapter_info();
+            println!(
+                "smoke ok: {} frames on {} ({:?}), mode launcher",
+                self.frames, info.name, info.backend
+            );
+            event_loop.exit();
+            return;
+        }
+
+        self.handle_gui_actions(actions, event_loop);
+        if wants_repaint || self.play.is_some() || self.opts.smoke_frames.is_some() {
+            window.request_redraw();
+        }
+    }
+
+    fn redraw_playing(&mut self, event_loop: &ActiveEventLoop) {
+        let now = Instant::now();
+        let smoke = self.opts.smoke_frames.is_some();
+        let lang = self.config.language;
+
+        {
+            let Some(play) = self.play.as_mut() else {
+                return;
+            };
+            if play.backlog_open || play.pause_open {
+                play.last_tick = Some(now);
+                play.accumulator = Duration::ZERO;
+            } else {
+                let dt = play
+                    .last_tick
+                    .map_or(STEP, |t| now - t)
+                    .min(Duration::from_millis(250));
+                play.last_tick = Some(now);
+                play.accumulator += dt;
+                if smoke {
+                    play.smoke_autopilot(self.frames);
+                    play.accumulator = STEP;
+                }
+                let mut steps = 0;
+                while play.accumulator >= STEP && steps < MAX_STEPS_PER_FRAME {
+                    play.tick(lang);
+                    play.accumulator -= STEP;
+                    steps += 1;
+                }
+                if steps == MAX_STEPS_PER_FRAME {
+                    play.accumulator = Duration::ZERO;
+                }
+            }
+            if play.toast.as_ref().is_some_and(|(_, until)| now >= *until) {
+                play.toast = None;
+            }
+        }
+
+        let (title, pause_open, script_name, is_demo) = {
+            let play = self.play.as_ref().expect("play active");
+            let t = if play.out.scene.script_name.is_empty() {
+                play.title_prefix.clone()
+            } else {
+                format!("{} [{}]", play.title_prefix, play.out.scene.script_name)
+            };
+            (
+                t,
+                play.pause_open,
+                play.out.scene.script_name.clone(),
+                play.is_demo,
+            )
+        };
+        self.update_window_title(&title);
+
+        let pause_gui = if pause_open {
+            let (Some(window), Some(gui)) = (self.window.clone(), self.gui.as_mut()) else {
+                return;
+            };
+            let model = PauseModel {
+                config: &self.config,
+                script_name: &script_name,
+                is_demo,
+                slots: &self.slots,
+                status_message: self.status_message.as_deref(),
+            };
+            Some(gui.run_pause(&window, &model))
+        } else {
+            None
+        };
+
+        let Some(play) = self.play.as_mut() else {
+            return;
+        };
+        let playing_movie =
+            play.out.status == RunStatus::PlayingMovie || play.media.movie().is_playing();
+        let toast = play.toast.as_ref().map(|(t, _)| t.as_str());
+        let scene = &play.out.scene;
+        let frame = UiFrame {
+            dialogue: scene.dialogue.as_ref(),
+            choices: if play.choices_active() {
+                &scene.choices
+            } else {
+                &[]
+            },
+            hovered_choice: play.hovered,
+            ui_language: self.config.language,
+            toast,
+            show_hint: play.show_hint,
+            playing_movie,
+            hide_ui: play.hide_ui,
+            backlog: play.backlog_open.then_some(BacklogView {
+                entries: &play.backlog,
+                scroll: play.backlog_scroll,
+            }),
+        };
+
+        let Some(renderer) = self.renderer.as_mut() else {
+            return;
+        };
+        if playing_movie {
+            if let Some(video_frame) = play.media.take_video_frame() {
+                renderer.update_video_frame(&video_frame);
+            }
+        } else if renderer.has_video_frame() {
+            renderer.clear_video_frame();
+        }
+        if self.ui.render(&frame) {
+            let c = self.ui.canvas();
+            renderer.set_overlay(c.width, c.height, &c.pixels);
+        }
+
+        let mut actions = Vec::new();
+        let status = if let Some((output, gui_actions)) = pause_gui {
+            actions = gui_actions;
+            let ppp = output.pixels_per_point;
+            let gui = self.gui.as_mut().expect("gui ready");
+            renderer.render_with_overlay(
+                scene,
+                play.assets.as_ref(),
+                |device, queue, encoder, view, _fmt, w, h| {
+                    gui.render(device, queue, encoder, view, w, h, ppp, output);
+                },
+            )
+        } else {
+            renderer.render(scene, play.assets.as_ref())
+        };
+
+        match status {
+            Ok(FrameStatus::Presented | FrameStatus::Skipped) => self.frames += 1,
+            Err(err) => {
+                self.failure = Some(format!("render failed: {err}"));
+                event_loop.exit();
+                return;
+            }
+        }
+
+        if let Some(limit) = self.opts.smoke_frames
+            && self.frames >= limit
+        {
+            let info = renderer.adapter_info();
+            println!(
+                "smoke ok: {} frames on {} ({:?}), status {:?}, script `{}` pc {}",
+                self.frames, info.name, info.backend, play.out.status, scene.script_name, scene.pc
+            );
+            event_loop.exit();
+            return;
+        }
+
+        if !actions.is_empty() {
+            self.handle_gui_actions(actions, event_loop);
+        }
+        if let Some(w) = &self.window {
+            w.request_redraw();
+        }
+    }
+
+    fn update_hover(&mut self, x: f64, y: f64) {
+        let (Some(renderer), Some(play)) = (&self.renderer, self.play.as_mut()) else {
+            return;
+        };
+        play.hovered = if play.choices_active() && !play.pause_open && !play.backlog_open {
+            renderer
+                .viewport()
+                .window_to_logical(x, y)
+                .and_then(|(lx, ly)| hit_test_choice(play.out.scene.choices.len(), lx, ly))
+        } else {
+            None
+        };
+    }
+}
+
+impl PlaySession {
+    fn notify(&mut self, lang: Language, msg: UiMessage) {
+        self.toast = Some((msg.text(lang).to_owned(), Instant::now() + TOAST_TIME));
+    }
+
+    fn choices_active(&self) -> bool {
+        self.out.status == RunStatus::WaitingForChoice && !self.out.scene.choices.is_empty()
     }
 
     fn scroll_backlog(&mut self, delta: isize) {
@@ -302,7 +1071,6 @@ impl App {
             language: d.language,
         };
         if self.last_logged_key.as_ref() == Some(&key) {
-            // Update in place (e.g. live language switch on the same dialogue line).
             if let Some(last) = self.backlog.last_mut() {
                 *last = entry;
             }
@@ -316,89 +1084,13 @@ impl App {
         }
     }
 
-    fn auto_save_on_exit(&mut self) {
-        if self.auto_saved
-            || self.opts.smoke_frames.is_some()
-            || self.halted
-            || self.frames == 0
-            || !self.auto_save_dirty
-            || self.out.status == RunStatus::Finished
-        {
-            return;
-        }
-        let Some(path) = &self.session.auto_save_path else {
-            return;
-        };
-        self.auto_saved = true;
-        if let Ok(bytes) = self.session.engine.save_state()
-            && write_save_atomic(path, &bytes).is_ok()
-        {
-            info!(path = %path.display(), "auto-saved on exit");
-        }
-    }
-
-    fn quick_save(&mut self) {
-        let path = &self.session.save_path;
-        let result = self
-            .session
-            .engine
-            .save_state()
-            .map_err(|e| e.to_string())
-            .and_then(|bytes| write_save_atomic(path, &bytes));
-        match result {
-            Ok(()) => {
-                info!(path = %path.display(), "quick saved");
-                self.notify(UiMessage::QuickSaved);
-            }
-            Err(err) => {
-                error!(%err, "quick save failed");
-                self.notify(UiMessage::SaveFailed);
-            }
-        }
-    }
-
-    fn quick_load(&mut self) {
-        let path = self.session.save_path.clone();
-        let bytes = match std::fs::read(&path) {
-            Ok(b) => b,
-            Err(_) => return self.notify(UiMessage::NoQuickSave),
-        };
-        match self.session.engine.load_state(&bytes) {
-            Ok(()) => {
-                info!(path = %path.display(), "quick loaded");
-                self.media.apply(&[
-                    MediaCommand::StopVoice,
-                    MediaCommand::StopSe { channel: None },
-                ]);
-                self.media.stop_movie();
-                if let Some(r) = &mut self.renderer {
-                    r.clear_video_frame();
-                }
-                self.sync_language_from_engine();
-                self.backlog.clear();
-                self.backlog_scroll = 0;
-                self.last_logged_key = None;
-                self.out.scene = self.session.engine.current_snapshot();
-                self.auto_save_dirty = true;
-                self.halted = false;
-                self.hovered = None;
-                self.notify(UiMessage::QuickLoaded);
-            }
-            Err(err) => {
-                error!(%err, "quick load failed");
-                self.notify(UiMessage::LoadFailed);
-            }
-        }
-    }
-
-    /// One fixed 60 Hz simulation step.
-    fn tick(&mut self) {
+    fn tick(&mut self, lang: Language) {
         let mut events = std::mem::take(&mut self.pending);
         events.extend(self.media.update(STEP));
         if self.halted {
             return;
         }
-        match self.session.engine.step(STEP, &events) {
+        match self.engine.step(STEP, &events) {
             Ok(out) => {
                 self.media.apply(&out.media);
                 if out.status == RunStatus::PlayingMovie
@@ -417,14 +1109,13 @@ impl App {
             Err(err) => {
                 error!(%err, "engine step failed; halting script (F9 to quick-load)");
                 self.halted = true;
-                self.notify(UiMessage::EngineError);
+                self.notify(lang, UiMessage::EngineError);
             }
         }
     }
 
-    /// Smoke mode autopilot: keeps the script moving without a human.
-    fn smoke_autopilot(&mut self) {
-        if self.frames % 20 != 10 {
+    fn smoke_autopilot(&mut self, frames: u64) {
+        if frames % 20 != 10 {
             return;
         }
         match self.out.status {
@@ -439,118 +1130,6 @@ impl App {
             _ => self.pending.push(InputEvent::Advance),
         }
     }
-
-    fn redraw(&mut self, event_loop: &ActiveEventLoop) {
-        let now = Instant::now();
-        if self.backlog_open {
-            // Pause simulation while the player is reading the backlog.
-            self.last_tick = Some(now);
-            self.accumulator = Duration::ZERO;
-        } else {
-            let dt = self
-                .last_tick
-                .map_or(STEP, |t| now - t)
-                .min(Duration::from_millis(250));
-            self.last_tick = Some(now);
-            self.accumulator += dt;
-            if self.opts.smoke_frames.is_some() {
-                self.smoke_autopilot();
-                // Deterministic: exactly one step per presented frame.
-                self.accumulator = STEP;
-            }
-            let mut steps = 0;
-            while self.accumulator >= STEP && steps < MAX_STEPS_PER_FRAME {
-                self.tick();
-                self.accumulator -= STEP;
-                steps += 1;
-            }
-            if steps == MAX_STEPS_PER_FRAME {
-                self.accumulator = Duration::ZERO;
-            }
-        }
-
-        if self.toast.as_ref().is_some_and(|(_, until)| now >= *until) {
-            self.toast = None;
-        }
-        let playing_movie =
-            self.out.status == RunStatus::PlayingMovie || self.media.movie().is_playing();
-        let toast = self.toast.as_ref().map(|(t, _)| t.as_str());
-        let scene = &self.out.scene;
-        if !scene.script_name.is_empty() && scene.script_name != self.last_title_script {
-            self.last_title_script = scene.script_name.clone();
-            if let Some(w) = &self.window {
-                w.set_title(&format!("{} [{}]", self.session.title, scene.script_name));
-            }
-        }
-        let frame = UiFrame {
-            dialogue: scene.dialogue.as_ref(),
-            choices: if self.choices_active() {
-                &scene.choices
-            } else {
-                &[]
-            },
-            hovered_choice: self.hovered,
-            ui_language: self.session.language,
-            toast,
-            show_hint: self.show_hint,
-            playing_movie,
-            hide_ui: self.hide_ui,
-            backlog: self.backlog_open.then_some(BacklogView {
-                entries: &self.backlog,
-                scroll: self.backlog_scroll,
-            }),
-        };
-        let Some(renderer) = self.renderer.as_mut() else {
-            return;
-        };
-        if playing_movie {
-            if let Some(video_frame) = self.media.take_video_frame() {
-                renderer.update_video_frame(&video_frame);
-            }
-        } else if renderer.has_video_frame() {
-            renderer.clear_video_frame();
-        }
-        if self.ui.render(&frame) {
-            let c = self.ui.canvas();
-            renderer.set_overlay(c.width, c.height, &c.pixels);
-        }
-        match renderer.render(scene, self.session.assets.as_ref()) {
-            Ok(FrameStatus::Presented | FrameStatus::Skipped) => self.frames += 1,
-            Err(err) => {
-                self.failure = Some(format!("render failed: {err}"));
-                event_loop.exit();
-                return;
-            }
-        }
-        if let Some(limit) = self.opts.smoke_frames
-            && self.frames >= limit
-        {
-            let info = renderer.adapter_info();
-            println!(
-                "smoke ok: {} frames on {} ({:?}), status {:?}, script `{}` pc {}",
-                self.frames, info.name, info.backend, self.out.status, scene.script_name, scene.pc
-            );
-            event_loop.exit();
-            return;
-        }
-        if let Some(w) = &self.window {
-            w.request_redraw();
-        }
-    }
-
-    fn update_hover(&mut self, x: f64, y: f64) {
-        let Some(renderer) = &self.renderer else {
-            return;
-        };
-        self.hovered = if self.choices_active() {
-            renderer
-                .viewport()
-                .window_to_logical(x, y)
-                .and_then(|(lx, ly)| hit_test_choice(self.out.scene.choices.len(), lx, ly))
-        } else {
-            None
-        };
-    }
 }
 
 impl ApplicationHandler for App {
@@ -559,10 +1138,10 @@ impl ApplicationHandler for App {
             return;
         }
         let mut attrs = Window::default_attributes()
-            .with_title(&self.session.title)
+            .with_title("open-mahoyo")
             .with_inner_size(LogicalSize::new(1280.0, 720.0))
-            .with_min_inner_size(LogicalSize::new(480.0, 270.0));
-        if self.opts.fullscreen {
+            .with_min_inner_size(LogicalSize::new(640.0, 480.0));
+        if self.config.fullscreen {
             attrs = attrs.with_fullscreen(Some(Fullscreen::Borderless(None)));
         }
         let window = match event_loop.create_window(attrs) {
@@ -582,8 +1161,15 @@ impl ApplicationHandler for App {
                     scale = window.scale_factor(),
                     width = size.width,
                     height = size.height,
-                    "Metal renderer ready"
+                    "GPU renderer ready"
                 );
+                let gui = GuiLayer::new(
+                    &window,
+                    r.device(),
+                    r.surface_format(),
+                    self.config.language,
+                );
+                self.gui = Some(gui);
                 self.renderer = Some(r);
             }
             Err(err) => {
@@ -596,29 +1182,84 @@ impl ApplicationHandler for App {
     }
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
-        match event {
-            WindowEvent::CloseRequested => event_loop.exit(),
-            WindowEvent::Resized(size) => {
-                if let Some(r) = &mut self.renderer {
-                    r.resize(size.width, size.height);
+        if matches!(event, WindowEvent::CloseRequested) {
+            self.auto_save_on_exit();
+            event_loop.exit();
+            return;
+        }
+        if let WindowEvent::Resized(size) = event {
+            if let Some(r) = &mut self.renderer {
+                r.resize(size.width, size.height);
+            }
+            if let Some(w) = &self.window {
+                w.request_redraw();
+            }
+        }
+        if matches!(event, WindowEvent::RedrawRequested) {
+            self.redraw(event_loop);
+            return;
+        }
+        if matches!(event, WindowEvent::Focused(false))
+            && let Some(play) = self.play.as_mut()
+        {
+            play.pending.push(InputEvent::SkipHeld(false));
+        }
+
+        if self.gui_active() {
+            // `Esc` closes the pause modal cleanly during gameplay.
+            if let WindowEvent::KeyboardInput {
+                event: ref key_ev, ..
+            } = event
+                && key_ev.state == ElementState::Pressed
+                && !key_ev.repeat
+                && matches!(key_ev.logical_key, Key::Named(NamedKey::Escape))
+                && let Some(play) = self.play.as_mut()
+                && play.pause_open
+            {
+                play.pause_open = false;
+                play.last_tick = Some(Instant::now());
+                play.accumulator = Duration::ZERO;
+                self.status_message = None;
+                if let Some(w) = &self.window {
+                    w.request_redraw();
+                }
+                return;
+            }
+            if let (Some(w), Some(gui)) = (&self.window, &mut self.gui) {
+                let resp = gui.on_window_event(w, &event);
+                if resp.repaint || matches!(event, WindowEvent::ScaleFactorChanged { .. }) {
+                    w.request_redraw();
                 }
             }
-            WindowEvent::RedrawRequested => self.redraw(event_loop),
+            return;
+        }
+
+        match event {
             WindowEvent::CursorMoved { position, .. } => self.update_hover(position.x, position.y),
-            WindowEvent::CursorLeft { .. } => self.hovered = None,
+            WindowEvent::CursorLeft { .. } => {
+                if let Some(play) = self.play.as_mut() {
+                    play.hovered = None;
+                }
+            }
             WindowEvent::MouseInput {
                 state: ElementState::Pressed,
                 button: MouseButton::Left,
                 ..
             } => {
-                if self.hide_ui {
-                    self.hide_ui = false;
-                } else if !self.backlog_open {
-                    let action =
-                        confirm_action(self.out.status, &self.out.scene.choices, self.hovered);
-                    if let Some(a) = action {
-                        self.perform(a, event_loop);
+                let action = if let Some(play) = self.play.as_mut() {
+                    if play.hide_ui {
+                        play.hide_ui = false;
+                        None
+                    } else if !play.backlog_open {
+                        confirm_action(play.out.status, &play.out.scene.choices, play.hovered)
+                    } else {
+                        None
                     }
+                } else {
+                    None
+                };
+                if let Some(a) = action {
+                    self.perform_game_action(a);
                 }
             }
             WindowEvent::MouseInput {
@@ -626,34 +1267,38 @@ impl ApplicationHandler for App {
                 button: MouseButton::Right,
                 ..
             } => {
-                self.perform(Action::ToggleHideUi, event_loop);
-            }
-            WindowEvent::Focused(false) => {
-                self.pending.push(InputEvent::SkipHeld(false));
+                self.perform_game_action(Action::ToggleHideUi);
             }
             WindowEvent::MouseWheel { delta, .. } => {
                 let y = match delta {
                     MouseScrollDelta::LineDelta(_, y) => y,
                     MouseScrollDelta::PixelDelta(pos) => (pos.y as f32) / 28.0,
                 };
-                self.scroll_accum = (self.scroll_accum + y).clamp(-16.0, 16.0);
-                let steps = self.scroll_accum.trunc() as isize;
+                let steps = if let Some(play) = self.play.as_mut() {
+                    play.scroll_accum = (play.scroll_accum + y).clamp(-16.0, 16.0);
+                    let s = play.scroll_accum.trunc() as isize;
+                    play.scroll_accum -= s as f32;
+                    s
+                } else {
+                    0
+                };
                 if steps != 0 {
-                    self.scroll_accum -= steps as f32;
-                    self.perform(Action::ScrollBacklog(steps), event_loop);
+                    self.perform_game_action(Action::ScrollBacklog(steps));
                 }
             }
             WindowEvent::KeyboardInput { event, .. } => {
-                let action = key_action(
-                    &event.logical_key,
-                    event.state == ElementState::Pressed,
-                    event.repeat,
-                    self.out.status,
-                    &self.out.scene.choices,
-                    self.hovered,
-                );
+                let action = self.play.as_ref().and_then(|play| {
+                    key_action(
+                        &event.logical_key,
+                        event.state == ElementState::Pressed,
+                        event.repeat,
+                        play.out.status,
+                        &play.out.scene.choices,
+                        play.hovered,
+                    )
+                });
                 if let Some(a) = action {
-                    self.perform(a, event_loop);
+                    self.perform_game_action(a);
                 }
             }
             _ => {}
@@ -661,7 +1306,9 @@ impl ApplicationHandler for App {
     }
 
     fn about_to_wait(&mut self, _event_loop: &ActiveEventLoop) {
-        if let Some(w) = &self.window {
+        if !self.gui_active()
+            && let Some(w) = &self.window
+        {
             w.request_redraw();
         }
     }
@@ -673,40 +1320,10 @@ impl ApplicationHandler for App {
     }
 }
 
-fn write_save_atomic(path: &std::path::Path, bytes: &[u8]) -> Result<(), String> {
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-    }
-    let tmp = path.with_extension("sav.tmp");
-    std::fs::write(&tmp, bytes).map_err(|e| e.to_string())?;
-    std::fs::rename(&tmp, path).map_err(|e| e.to_string())
-}
-
-/// Platform-standard save file path (with temp-dir fallback):
-/// - macOS: `~/Library/Application Support/open-mahoyo/saves/<name>.sav`
-/// - Linux: `$XDG_DATA_HOME/open-mahoyo/saves/<name>.sav` or `~/.local/share/open-mahoyo/saves/<name>.sav`
-/// - Windows: `%APPDATA%\open-mahoyo\saves\<name>.sav`
+/// Platform-standard save path helper (re-exported for tests).
+#[cfg(test)]
 pub fn save_path(name: &str) -> PathBuf {
-    #[cfg(target_os = "macos")]
-    let base = std::env::var_os("HOME")
-        .map(|h| PathBuf::from(h).join("Library/Application Support/open-mahoyo"))
-        .unwrap_or_else(|| std::env::temp_dir().join("open-mahoyo"));
-
-    #[cfg(target_os = "windows")]
-    let base = std::env::var_os("APPDATA")
-        .map(|a| PathBuf::from(a).join("open-mahoyo"))
-        .unwrap_or_else(|| std::env::temp_dir().join("open-mahoyo"));
-
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-    let base = std::env::var_os("XDG_DATA_HOME")
-        .filter(|v| !v.is_empty())
-        .map(|d| PathBuf::from(d).join("open-mahoyo"))
-        .or_else(|| {
-            std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share/open-mahoyo"))
-        })
-        .unwrap_or_else(|| std::env::temp_dir().join("open-mahoyo"));
-
-    base.join("saves").join(format!("{name}.sav"))
+    storage::save_path(name)
 }
 
 #[cfg(test)]

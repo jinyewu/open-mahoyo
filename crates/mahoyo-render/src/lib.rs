@@ -820,11 +820,44 @@ impl Renderer {
         self.compositor.has_video_frame()
     }
 
+    pub fn device(&self) -> &wgpu::Device {
+        self.compositor.device()
+    }
+
+    pub fn queue(&self) -> &wgpu::Queue {
+        self.compositor.queue()
+    }
+
+    pub fn surface_format(&self) -> wgpu::TextureFormat {
+        self.config.format
+    }
+
     pub fn render(
         &mut self,
         scene: &SceneSnapshot,
         assets: &dyn AssetSource,
     ) -> Result<FrameStatus, RenderError> {
+        self.render_with_overlay(scene, assets, |_, _, _, _, _, _, _| {})
+    }
+
+    /// Composites `scene` and then invokes `draw_overlay` on the same command encoder before present.
+    pub fn render_with_overlay<F>(
+        &mut self,
+        scene: &SceneSnapshot,
+        assets: &dyn AssetSource,
+        draw_overlay: F,
+    ) -> Result<FrameStatus, RenderError>
+    where
+        F: FnOnce(
+            &wgpu::Device,
+            &wgpu::Queue,
+            &mut wgpu::CommandEncoder,
+            &wgpu::TextureView,
+            wgpu::TextureFormat,
+            u32,
+            u32,
+        ),
+    {
         let frame = match self.surface.get_current_texture() {
             Ok(f) => f,
             Err(wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated) => {
@@ -850,6 +883,90 @@ impl Renderer {
         let (w, h) = (self.config.width, self.config.height);
         self.compositor
             .encode(&mut encoder, &view, w, h, scene, assets);
+        draw_overlay(
+            self.compositor.device(),
+            self.compositor.queue(),
+            &mut encoder,
+            &view,
+            self.config.format,
+            w,
+            h,
+        );
+        self.compositor.queue().submit([encoder.finish()]);
+        frame.present();
+        Ok(FrameStatus::Presented)
+    }
+
+    /// Clears the surface to `clear` and invokes `draw_overlay` (used for the Launcher screen).
+    pub fn render_clear_with_overlay<F>(
+        &mut self,
+        clear: ColorRgba,
+        draw_overlay: F,
+    ) -> Result<FrameStatus, RenderError>
+    where
+        F: FnOnce(
+            &wgpu::Device,
+            &wgpu::Queue,
+            &mut wgpu::CommandEncoder,
+            &wgpu::TextureView,
+            wgpu::TextureFormat,
+            u32,
+            u32,
+        ),
+    {
+        let frame = match self.surface.get_current_texture() {
+            Ok(f) => f,
+            Err(wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated) => {
+                self.surface
+                    .configure(self.compositor.device(), &self.config);
+                return Ok(FrameStatus::Skipped);
+            }
+            Err(wgpu::SurfaceError::OutOfMemory) => return Err(RenderError::OutOfMemory),
+            Err(err) => {
+                warn!(%err, "surface acquire failed; skipping frame");
+                return Ok(FrameStatus::Skipped);
+            }
+        };
+        let view = frame
+            .texture
+            .create_view(&wgpu::TextureViewDescriptor::default());
+        let mut encoder =
+            self.compositor
+                .device()
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("open-mahoyo-launcher-frame"),
+                });
+        {
+            let _pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("open-mahoyo-clear"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color {
+                            r: clear.r as f64,
+                            g: clear.g as f64,
+                            b: clear.b as f64,
+                            a: clear.a as f64,
+                        }),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+        }
+        let (w, h) = (self.config.width, self.config.height);
+        draw_overlay(
+            self.compositor.device(),
+            self.compositor.queue(),
+            &mut encoder,
+            &view,
+            self.config.format,
+            w,
+            h,
+        );
         self.compositor.queue().submit([encoder.finish()]);
         frame.present();
         Ok(FrameStatus::Presented)
